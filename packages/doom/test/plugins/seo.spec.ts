@@ -61,7 +61,7 @@ describe('cleanPageSummary', () => {
     ).toBe('灵雀云容器平台')
     expect(
       cleanPageSummary('<Term name="productShort" textCase="capitalize" />'),
-    ).toBe('ACP')
+    ).toBe('Acp')
   })
 })
 
