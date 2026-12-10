@@ -1,35 +1,26 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
 import type { PageIndexInfo, RspressPlugin } from '@rspress/core'
 
-import type { Language } from '../../shared/index.ts'
-import { namedTerms, type TermName } from '../../terms.ts'
+import { getDefaultTerm } from '../../shared/default-term.ts'
+import { Language } from '../../shared/index.ts'
+import { baseResolve } from '../../utils/index.ts'
 
 const MDX_COMMENT_PATTERN = /\{\/\*[\s\S]*?\*\/\}/g
 const JSX_TAG_PATTERN = /<\/?[A-Z][^>]*>/gi
 const TERM_PATTERN = /<Term\b([^>]*)>([\s\S]*?)<\/Term>|<Term\b([^>]*)\/>/g
 const TERM_NAME_PATTERN = /\bname\s*=\s*["']([^"']+)["']/
 const TEXT_CASE_PATTERN = /\btextCase\s*=\s*["']([^"']+)["']/
+const DIRECTIVE_PATTERN = /:::[a-z-]+\s*|:::/gi
+const MARKDOWN_LINK_PATTERN = /\[([^\]]+)\]\([^)]*\)/g
 
-const termText = (attributes: string, language: Language) => {
-  const name = TERM_NAME_PATTERN.exec(attributes)?.[1] as TermName | undefined
-  const term = name
-    ? namedTerms[name][language] || namedTerms[name].en
-    : undefined
-  if (!term) {
-    return ''
-  }
-
-  const textCase = TEXT_CASE_PATTERN.exec(attributes)?.[1]
-  if (textCase === 'lower') {
-    return term.toLowerCase()
-  }
-  if (textCase === 'upper') {
-    return term.toUpperCase()
-  }
-  if (textCase === 'capitalize') {
-    return term.replace(/\b\w/g, (letter) => letter.toUpperCase())
-  }
-  return term
-}
+const termText = (attributes: string, language: Language) =>
+  getDefaultTerm(
+    TERM_NAME_PATTERN.exec(attributes)?.[1],
+    language,
+    TEXT_CASE_PATTERN.exec(attributes)?.[1],
+  ) ?? ''
 
 /**
  * Converts source markup that leaked into a page summary into readable text.
@@ -55,40 +46,21 @@ export const cleanPageSummary = (
       ) => termText(pairAttributes || selfAttributes || '', language),
     )
     .replace(JSX_TAG_PATTERN, '')
+    .replace(DIRECTIVE_PATTERN, '')
+    .replace(MARKDOWN_LINK_PATTERN, '$1')
     .replace(/\s+/g, ' ')
     .trim()
 }
 
-const extractRawDescription = (content: string) => {
-  const lines = content.split(/\r?\n/)
-  const description: string[] = []
-  let foundH1 = false
-
-  for (const line of lines) {
-    if (/^#\s+/.test(line)) {
-      foundH1 = true
-      continue
-    }
-    if (foundH1 && /^##\s+/.test(line)) {
-      break
-    }
-    if (foundH1 && line.trim()) {
-      description.push(line.trim())
-    }
-  }
-
-  return description.join(' ')
-}
-
-const cleanPage = (page: PageIndexInfo, language: Language) => {
-  const sourceDescription = page.frontmatter.description
-    ? page.description
-    : page._flattenContent
-      ? extractRawDescription(page._flattenContent)
-      : page.description
-  const cleaned = cleanPageSummary(sourceDescription, language)
+const cleanPage = (page: PageIndexInfo, fallbackLanguage: Language) => {
+  const language = Object.hasOwn(Language, page.lang)
+    ? (page.lang as Language)
+    : fallbackLanguage
+  const cleaned = cleanPageSummary(page.description, language)
   if (cleaned) {
     page.description = cleaned
+  } else if (page.description) {
+    page.description = cleanPageSummary(page.title, language)
   }
 }
 
@@ -100,6 +72,35 @@ export const seoPlugin = ({
   expandTerms: boolean
 }): RspressPlugin => ({
   name: 'doom-seo',
+  builderConfig: {
+    tools: {
+      rspack(_config, { appendPlugins, rspack }) {
+        if (!expandTerms) {
+          return
+        }
+        const components = baseResolve('runtime/components')
+        const source = path.join(components, '_DefaultTerm.tsx')
+        const replacement = fs.existsSync(source)
+          ? source
+          : path.join(components, '_DefaultTerm.js')
+        // Replace Doom's Term in both build targets. Other users of the
+        // overrides hook, such as the navigation title, keep their behavior.
+        appendPlugins(
+          new rspack.NormalModuleReplacementPlugin(
+            /(?:^|[\\/])Term\.(?:js|tsx)$/,
+            (data) => {
+              if (
+                data.context === components ||
+                path.dirname(data.request) === components
+              ) {
+                data.request = replacement
+              }
+            },
+          ),
+        )
+      },
+    },
+  },
   extendPageData(page) {
     if (expandTerms) {
       cleanPage(page, language)

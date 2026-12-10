@@ -21,7 +21,6 @@ const stableEntryFilename: Rspack.Filename = (pathData) =>
 export interface GlobalPluginOptions {
   version?: string
   download?: boolean
-  expandTerms?: boolean
 }
 
 export interface GlobalVirtual extends GlobalPluginOptions {
@@ -41,7 +40,6 @@ declare module 'doom-@global-virtual' {
 export const globalPlugin = ({
   version,
   download,
-  expandTerms,
 }: GlobalPluginOptions): RspressPlugin => {
   let sidebarAsset: SidebarAsset | undefined
 
@@ -86,7 +84,6 @@ export const globalPlugin = ({
             productsOverview: config.productsOverview,
             version,
             download,
-            expandTerms,
             sites: config.sites?.map((site) => ({
               ...site,
               base: addTrailingSlash(

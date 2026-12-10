@@ -103,17 +103,7 @@ const fetchSiteOverrides = async (
 }
 
 export const useSiteOverrides = (): SiteOverridesItem => {
-  const [siteOverrides, setSiteOverrides] = useState(() => {
-    if (!virtual.expandTerms) {
-      return normalizedSiteOverrides
-    }
-    const terms = normalizeOverrides(namedTerms)
-    return {
-      en: { terms: terms.en },
-      zh: { terms: terms.zh },
-      ru: { terms: terms.ru },
-    }
-  })
+  const [siteOverrides, setSiteOverrides] = useState(normalizedSiteOverrides)
 
   const lang = useLang()
 
@@ -123,7 +113,7 @@ export const useSiteOverrides = (): SiteOverridesItem => {
   )
 
   useEffect(() => {
-    if (virtual.expandTerms || normalizedSiteOverrides) {
+    if (normalizedSiteOverrides) {
       return
     }
     void fetchSiteOverrides(virtual.version, acpSite).then(setSiteOverrides)

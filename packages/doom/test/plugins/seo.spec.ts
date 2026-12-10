@@ -36,6 +36,12 @@ describe('cleanPageSummary', () => {
       expected: 'Read this page',
     },
     {
+      name: 'warning directive and markdown links',
+      input:
+        ':::warning ALB is deprecated. Use the [ingress-nginx-operator](../ingress_nginx_operator.mdx). :::',
+      expected: 'ALB is deprecated. Use the ingress-nginx-operator.',
+    },
+    {
       name: 'Term uses the default product name',
       input: 'Use <Term name="product" /> with <Term name="productShort" />.',
       expected: 'Use Alauda Container Platform with ACP.',
@@ -63,14 +69,29 @@ describe('seoPlugin', () => {
   test('cleans page metadata and search index summaries only when enabled', async () => {
     const enabled = seoPlugin({ language: 'en', expandTerms: true })
     const metadata = page('Read <Term name="product" /> {/* note */}')
-    metadata._flattenContent =
-      '# Title\n\nRead <Term name="product" /> {/* note */}\n\n## Next'
     const index = page('Read <K8sAPI name="widgets.example.io" />')
     await enabled.extendPageData?.(metadata, true)
     await enabled.modifySearchIndexData?.([index], true)
     expect(metadata.description).toBe('Read Alauda Container Platform')
     expect(index.description).toBe('Read')
     expect(metadata.content).toContain('<Term')
+
+    const backup = page(
+      '{/* cspell:disable-next-line */} <K8sAPI name="backuprepositories.velero.io" />',
+    )
+    backup.title = 'BackupRepository'
+    await enabled.extendPageData?.(backup, true)
+    await enabled.modifySearchIndexData?.([backup], true)
+    expect(backup.description).toBe('BackupRepository')
+
+    const alb = page(
+      ':::warning ALB is deprecated. Use the [ingress-nginx-operator](../ingress_nginx_operator.mdx). ::: ALB is a Kubernetes Gateway.',
+    )
+    await enabled.extendPageData?.(alb, true)
+    await enabled.modifySearchIndexData?.([alb], true)
+    expect(alb.description).toBe(
+      'ALB is deprecated. Use the ingress-nginx-operator. ALB is a Kubernetes Gateway.',
+    )
 
     const disabled = seoPlugin({ language: 'en', expandTerms: false })
     const untouched = page('Read <Term name="product" />')

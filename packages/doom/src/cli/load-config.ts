@@ -306,7 +306,7 @@ const getCommonConfig = async ({
       autoSidebarPlugin({ export: export_, ignore }),
       autoTocPlugin(),
       directivesPlugin(),
-      globalPlugin({ version, download, expandTerms }),
+      globalPlugin({ version, download }),
       mermaidPlugin(),
       permissionPlugin({
         localBasePath,
@@ -317,10 +317,11 @@ const getCommonConfig = async ({
         force,
       }),
       searchIndexPlugin(),
-      seoPlugin({
-        language: (fallbackToZh ? 'zh' : (config.lang ?? 'en')) as Language,
-        expandTerms: !!expandTerms,
-      }),
+      expandTerms &&
+        seoPlugin({
+          language: (fallbackToZh ? 'zh' : (config.lang ?? 'en')) as Language,
+          expandTerms,
+        }),
     ].filter(Boolean),
     search: algoliaOptions ? false : undefined,
     builderConfig: {
