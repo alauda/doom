@@ -9,7 +9,7 @@ import { baseResolve } from '../../utils/index.ts'
 
 const MDX_COMMENT_PATTERN = /\{\/\*[\s\S]*?\*\/\}/g
 const HTML_COMMENT_PATTERN = /<!--(?:(?!<!--)[\s\S])*?-->/g
-const JSX_TAG_PATTERN = /<\/?[A-Za-z](?:[^<>"']|"[^"]*"|'[^']*')*>/g
+const JSX_TAG_PATTERN = /<\/?[A-Z](?:[^<>"']|"[^"]*"|'[^']*')*>/gi
 const TERM_PATTERN = /<Term\b([^>]*)>([\s\S]*?)<\/Term>|<Term\b([^>]*)\/>/g
 const TERM_NAME_PATTERN = /\bname\s*=\s*["']([^"']+)["']/
 const TEXT_CASE_PATTERN = /\btextCase\s*=\s*["']([^"']+)["']/
