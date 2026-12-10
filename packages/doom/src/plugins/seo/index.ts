@@ -9,7 +9,7 @@ import { baseResolve } from '../../utils/index.ts'
 
 const MDX_COMMENT_PATTERN = /\{\/\*[\s\S]*?\*\/\}/g
 const HTML_COMMENT_PATTERN = /<!--(?:(?!<!--)[\s\S])*?-->/g
-const JSX_TAG_PATTERN = /<\/?[A-Z](?:[^<>"']|"[^"]*"|'[^']*')*>/gi
+const JSX_TAG_PATTERN = /<\/?[A-Za-z](?:[^<>"']|"[^"]*"|'[^']*')*>/g
 const TERM_PATTERN = /<Term\b([^>]*)>([\s\S]*?)<\/Term>|<Term\b([^>]*)\/>/g
 const TERM_NAME_PATTERN = /\bname\s*=\s*["']([^"']+)["']/
 const TEXT_CASE_PATTERN = /\btextCase\s*=\s*["']([^"']+)["']/
@@ -22,6 +22,17 @@ const termText = (attributes: string, language: Language) =>
     language,
     TEXT_CASE_PATTERN.exec(attributes)?.[1],
   ) ?? ''
+
+const omitMarkup = (text: string, pattern: RegExp) => {
+  const parts: string[] = []
+  let end = 0
+  for (const match of text.matchAll(pattern)) {
+    parts.push(text.slice(end, match.index))
+    end = match.index + match[0].length
+  }
+  parts.push(text.slice(end))
+  return parts.join('')
+}
 
 /**
  * Converts source markup that leaked into a page summary into readable text.
@@ -40,19 +51,20 @@ export const cleanPageSummary = (
   // Removing markup can expose another tag or comment on the next pass.
   do {
     previous = cleaned
-    cleaned = cleaned
-      .replace(MDX_COMMENT_PATTERN, '')
-      .replace(HTML_COMMENT_PATTERN, '')
-      .replace(
-        TERM_PATTERN,
-        (
-          _match,
-          pairAttributes: string,
-          _children: string,
-          selfAttributes: string,
-        ) => termText(pairAttributes || selfAttributes || '', language),
-      )
-      .replace(JSX_TAG_PATTERN, '')
+    const withoutComments = omitMarkup(
+      omitMarkup(cleaned, MDX_COMMENT_PATTERN),
+      HTML_COMMENT_PATTERN,
+    )
+    const withTerms = withoutComments.replace(
+      TERM_PATTERN,
+      (
+        _match,
+        pairAttributes: string,
+        _children: string,
+        selfAttributes: string,
+      ) => termText(pairAttributes || selfAttributes || '', language),
+    )
+    cleaned = omitMarkup(withTerms, JSX_TAG_PATTERN)
       .replace(DIRECTIVE_PATTERN, '')
       .replace(MARKDOWN_LINK_PATTERN, '$1')
   } while (cleaned !== previous)
