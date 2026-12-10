@@ -8,7 +8,8 @@ import { Language } from '../../shared/index.ts'
 import { baseResolve } from '../../utils/index.ts'
 
 const MDX_COMMENT_PATTERN = /\{\/\*[\s\S]*?\*\/\}/g
-const JSX_TAG_PATTERN = /<\/?[A-Z][^>]*>/gi
+const HTML_COMMENT_PATTERN = /<!--(?:(?!<!--)[\s\S])*?-->/g
+const JSX_TAG_PATTERN = /<\/?[A-Z](?:[^<>"']|"[^"]*"|'[^']*')*>/gi
 const TERM_PATTERN = /<Term\b([^>]*)>([\s\S]*?)<\/Term>|<Term\b([^>]*)\/>/g
 const TERM_NAME_PATTERN = /\bname\s*=\s*["']([^"']+)["']/
 const TEXT_CASE_PATTERN = /\btextCase\s*=\s*["']([^"']+)["']/
@@ -34,22 +35,29 @@ export const cleanPageSummary = (
     return summary
   }
 
-  return summary
-    .replace(MDX_COMMENT_PATTERN, '')
-    .replace(
-      TERM_PATTERN,
-      (
-        _match,
-        pairAttributes: string,
-        _children: string,
-        selfAttributes: string,
-      ) => termText(pairAttributes || selfAttributes || '', language),
-    )
-    .replace(JSX_TAG_PATTERN, '')
-    .replace(DIRECTIVE_PATTERN, '')
-    .replace(MARKDOWN_LINK_PATTERN, '$1')
-    .replace(/\s+/g, ' ')
-    .trim()
+  let cleaned = summary
+  let previous: string
+  // Removing markup can expose another tag or comment on the next pass.
+  do {
+    previous = cleaned
+    cleaned = cleaned
+      .replace(MDX_COMMENT_PATTERN, '')
+      .replace(HTML_COMMENT_PATTERN, '')
+      .replace(
+        TERM_PATTERN,
+        (
+          _match,
+          pairAttributes: string,
+          _children: string,
+          selfAttributes: string,
+        ) => termText(pairAttributes || selfAttributes || '', language),
+      )
+      .replace(JSX_TAG_PATTERN, '')
+      .replace(DIRECTIVE_PATTERN, '')
+      .replace(MARKDOWN_LINK_PATTERN, '$1')
+  } while (cleaned !== previous)
+
+  return cleaned.replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()
 }
 
 const cleanPage = (page: PageIndexInfo, fallbackLanguage: Language) => {

@@ -36,6 +36,26 @@ describe('cleanPageSummary', () => {
       expected: 'Read this page',
     },
     {
+      name: 'tags split by nested tags',
+      input: '<Pa<Panel>nel>Read this</Pa<Panel>nel>',
+      expected: 'Read this',
+    },
+    {
+      name: 'angle brackets in a quoted attribute',
+      input: '<Callout title="a < b">Read this</Callout>',
+      expected: 'Read this',
+    },
+    {
+      name: 'comments split by nested comments',
+      input: 'Read <!-<!-- note -->- hidden --> this',
+      expected: 'Read this',
+    },
+    {
+      name: 'remaining angle brackets',
+      input: 'Use <<Tabs>> and compare 1 < 2',
+      expected: 'Use and compare 1 2',
+    },
+    {
       name: 'warning directive and markdown links',
       input:
         ':::warning ALB is deprecated. Use the [ingress-nginx-operator](../ingress_nginx_operator.mdx). :::',
