@@ -190,7 +190,7 @@ Options:
 :::
 
 :::tip
-翻译功能须在本地配置 `ALAUDA_OPENAI_BASE_URL` 和 `ALAUDA_OPENAI_API_KEY` 环境变量，请联系各自团队 Leader 获取
+翻译功能须在本地配置 `ALAUDA_OPENAI_BASE_URL` 和 `ALAUDA_OPENAI_API_KEY` 环境变量，请联系各自团队 Leader 获取。网关因并发或额度拒绝请求时，可以通过 `ALAUDA_OPENAI_REJECTION_MAX_RETRIES`、`ALAUDA_OPENAI_REJECTION_MAX_WAIT_MS`、`ALAUDA_OPENAI_REJECTION_BASE_DELAY_MS` 和 `ALAUDA_OPENAI_REJECTION_JITTER_RATIO` 调整退避策略。默认值分别为重试 6 次、总等待 300000 毫秒、基础等待 5000 毫秒和 0.25 抖动比例。
 :::
 
 文档中可以使用元数据控制翻译行为

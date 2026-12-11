@@ -1,5 +1,5 @@
 ---
-sourceSHA: 93a5f6e098906ab31f8264571e394b1f030f5b74cd652e837df39857035545eb
+sourceSHA: 4dbc9d093dd5323d5fac158a645ee17c7087dd0b069cb6332218882c8ad6fe65
 ---
 
 # Getting Started \{#start}
@@ -194,7 +194,7 @@ In particular, if you use `-g '*'` for a full translation, the file lists in the
 :::
 
 :::tip
-The translation feature requires the `ALAUDA_OPENAI_BASE_URL` and `ALAUDA_OPENAI_API_KEY` environment variables to be configured locally. Please contact your team Leader to obtain them.
+The translation feature requires the `ALAUDA_OPENAI_BASE_URL` and `ALAUDA_OPENAI_API_KEY` environment variables to be configured locally. Please contact your team Leader to obtain them. When the gateway rejects a request for concurrency or quota reasons, you can tune `ALAUDA_OPENAI_REJECTION_MAX_RETRIES`, `ALAUDA_OPENAI_REJECTION_MAX_WAIT_MS`, `ALAUDA_OPENAI_REJECTION_BASE_DELAY_MS`, and `ALAUDA_OPENAI_REJECTION_JITTER_RATIO`. They default to 6 retries, 300000 milliseconds of total waiting, a 5000-millisecond base delay, and 0.25 jitter.
 :::
 
 You can use metadata in the documentation to control translation behavior:

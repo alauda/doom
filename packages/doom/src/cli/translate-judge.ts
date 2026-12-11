@@ -1,5 +1,20 @@
-import type { Model, Models, ThinkingLevel } from '@earendil-works/pi-ai'
+import type {
+  AssistantMessage,
+  Model,
+  Models,
+  ThinkingLevel,
+} from '@earendil-works/pi-ai'
 
+import {
+  DEFAULT_REJECTION_BASE_DELAY_MS,
+  DEFAULT_REJECTION_JITTER_RATIO,
+  DEFAULT_REJECTION_MAX_RETRIES,
+  DEFAULT_REJECTION_MAX_WAIT_MS,
+  retryAfterFromResponse,
+  withRejectionBackoff,
+  type RetryEvent,
+  type RetryPolicy,
+} from './translate-backoff.ts'
 import type { TranslationFinding } from './translate-checker.ts'
 
 /**
@@ -123,6 +138,8 @@ export interface CreateJudgeOptions {
   maxRetries?: number
   /** First backoff, doubled per attempt. */
   retryDelayMs?: number
+  retryPolicy?: RetryPolicy
+  onRetry?: (event: RetryEvent) => void
   /**
    * Called with each raw reading, before the draws are compared.
    *
@@ -145,7 +162,7 @@ export const DEFAULT_JUDGE_DRAWS = 2
  * readings will meet it. Retrying is not softening the check — a reading that
  * never succeeds still fails the document.
  */
-export const DEFAULT_JUDGE_MAX_RETRIES = 6
+export const DEFAULT_JUDGE_MAX_RETRIES = DEFAULT_REJECTION_MAX_RETRIES
 /**
  * 5 s, doubled per attempt: about five minutes in all.
  *
@@ -154,7 +171,7 @@ export const DEFAULT_JUDGE_MAX_RETRIES = 6
  * of about thirty seconds turned a busy gateway into a failed document — and,
  * before `translate.ts` learned to contain it, into a failed run.
  */
-export const DEFAULT_JUDGE_RETRY_DELAY_MS = 5_000
+export const DEFAULT_JUDGE_RETRY_DELAY_MS = DEFAULT_REJECTION_BASE_DELAY_MS
 
 const SYSTEM_PROMPT = `You are reviewing a translation of technical documentation. You are not improving it and not rewriting it: you are saying what is wrong with it, if anything.
 
@@ -376,6 +393,13 @@ export const createJudge = ({
   limit,
   maxRetries = DEFAULT_JUDGE_MAX_RETRIES,
   retryDelayMs = DEFAULT_JUDGE_RETRY_DELAY_MS,
+  retryPolicy = {
+    maxRetries,
+    maxWaitMs: DEFAULT_REJECTION_MAX_WAIT_MS,
+    baseDelayMs: retryDelayMs,
+    jitterRatio: DEFAULT_REJECTION_JITTER_RATIO,
+  },
+  onRetry,
   onDraw,
 }: CreateJudgeOptions): Judge => {
   let readings = 0
@@ -396,30 +420,41 @@ export const createJudge = ({
       ],
     }
 
-    let lastError = 'unknown'
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const reply = await limit(() =>
-        models.completeSimple(model, context, {
-          reasoning: reasoningEffort,
-          maxRetries,
-        }),
-      )
-      if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
-        const drawn = parseFindings(contentText(reply.content))
-        onDraw?.(drawn)
-        return drawn
-      }
-      lastError = reply.errorMessage ?? reply.stopReason
-      if (attempt < maxRetries) {
-        // A whole corpus is thousands of readings, and a gateway under load
-        // refuses some of them. Backing off and asking again is not softening
-        // the gate: running out of attempts still throws.
-        await new Promise((resolve) =>
-          globalThis.setTimeout(resolve, retryDelayMs * 2 ** attempt),
-        )
-      }
-    }
-    throw new Error(`The judge model failed: ${lastError}`)
+    return withRejectionBackoff({
+      policy: retryPolicy,
+      onRetry,
+      attempt: async () => {
+        let retryAfterMs: number | undefined
+        let reply: AssistantMessage
+        try {
+          reply = await limit(() =>
+            models.completeSimple(model, context, {
+              reasoning: reasoningEffort,
+              maxRetries: 0,
+              onResponse: (response) => {
+                retryAfterMs = retryAfterFromResponse(response)
+              },
+            }),
+          )
+        } catch (error) {
+          return {
+            ok: false as const,
+            message: error instanceof Error ? error.message : String(error),
+            retryAfterMs,
+          }
+        }
+        if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
+          const drawn = parseFindings(contentText(reply.content))
+          onDraw?.(drawn)
+          return { ok: true as const, value: drawn }
+        }
+        return {
+          ok: false as const,
+          message: reply.errorMessage ?? reply.stopReason,
+          retryAfterMs,
+        }
+      },
+    })
   }
 
   return {

@@ -34,6 +34,10 @@ import {
   translateCodeFile,
 } from './helpers.js'
 import { loadConfig } from './load-config.js'
+import {
+  DeterministicRejectionError,
+  RejectionRetryError,
+} from './translate-backoff.js'
 import { createSegmentTranslator } from './translate-call.js'
 import {
   type TranslateCheckOptions,
@@ -49,6 +53,7 @@ import {
   REQUESTS_PER_MINUTE_ENV,
   createLimits,
   positiveIntFromEnv,
+  rejectionPolicyFromEnv,
 } from './translate-limits.js'
 import { maskAst } from './translate-mask.js'
 import {
@@ -558,6 +563,7 @@ export const translateCommand = new Command('translate')
       concurrency,
       requestsPerMinute,
     })
+    const rejectionPolicy = rejectionPolicyFromEnv()
 
     const reasoningEffort =
       translateOptions.reasoningEffort ?? DEFAULT_REASONING_EFFORT
@@ -580,6 +586,12 @@ export const translateCommand = new Command('translate')
           draws: translateOptions.judge?.segmentDraws ?? DEFAULT_SEGMENT_DRAWS,
           votes: translateOptions.judge?.segmentVotes ?? DEFAULT_SEGMENT_VOTES,
           limit: modelCallLimit,
+          retryPolicy: rejectionPolicy,
+          onRetry: (event) => {
+            logger.info(
+              `Judge model refusal: waiting ${event.delayMs}ms before retry ${event.attempt} (${event.source}, total ${event.waitedMs}ms).`,
+            )
+          },
         })
       : undefined
     const documentJudge =
@@ -590,6 +602,12 @@ export const translateCommand = new Command('translate')
             reasoningEffort: judgeReasoning,
             draws: translateOptions.judge?.draws,
             limit: modelCallLimit,
+            retryPolicy: rejectionPolicy,
+            onRetry: (event) => {
+              logger.info(
+                `Document judge refusal: waiting ${event.delayMs}ms before retry ${event.attempt} (${event.source}, total ${event.waitedMs}ms).`,
+              )
+            },
           })
         : undefined
 
@@ -733,7 +751,17 @@ export const translateCommand = new Command('translate')
             failures.push({
               file: targetRelativePath,
               result: {
-                findings: [{ rule: 'doom-translate:error', reason: detail }],
+                findings: [
+                  {
+                    rule:
+                      error instanceof RejectionRetryError
+                        ? 'doom-translate:quota-or-concurrency'
+                        : error instanceof DeterministicRejectionError
+                          ? 'doom-translate:deterministic-error'
+                          : 'doom-translate:error',
+                    reason: detail,
+                  },
+                ],
                 failure: { kind: 'error', detail },
                 outcomes: [],
                 assemblyRounds: 0,
@@ -829,6 +857,12 @@ export const translateCommand = new Command('translate')
             targetLanguage: Language[target],
             processor,
             limit: modelCallLimit,
+            retryPolicy: rejectionPolicy,
+            onRetry: (event) => {
+              logger.info(
+                `${cyan(sourceRelativePath)}: model refusal, waiting ${event.delayMs}ms before retry ${event.attempt} (${event.source}, total ${event.waitedMs}ms).`,
+              )
+            },
           })
 
           const result = await translateDocument({
