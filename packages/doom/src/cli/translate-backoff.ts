@@ -5,6 +5,11 @@ export const DEFAULT_REJECTION_JITTER_RATIO = 0.25
 
 type RetryCategory = 'quota-or-concurrency' | 'transient-gateway'
 
+interface StreamError {
+  type?: string
+  code?: string
+}
+
 export interface RetryPolicy {
   maxRetries: number
   maxWaitMs: number
@@ -23,6 +28,7 @@ export interface GatewayFailure {
   status?: number
   retryAfterMs?: number
   networkError?: boolean
+  streamError?: StreamError
 }
 
 export interface RetryAttemptFailure extends GatewayFailure {
@@ -95,21 +101,64 @@ export class DeterministicRejectionError extends Error {
 const refusalMessage =
   /\b(?:concurrency\s+limit\s+exceeded|(?:gateway[ _])?queue[ _](?:is[ _])?full|queue\s+at\s+capacity|quota\s+exceeded|rate[ _]limit[ _]exceeded|insufficient_quota|too\s+many\s+requests)\b/iu
 
+const nonRetryableServerStatuses = new Set([501, 505, 506, 508, 510, 511])
+const terminalStreamTags = new Set([
+  'authentication_error',
+  'invalid_api_key',
+  'permission_error',
+  'permission_denied',
+  'invalid_request_error',
+  'invalid_parameter',
+])
+const refusalStreamTags = new Set([
+  'rate_limit_error',
+  'rate_limit_exceeded',
+  'insufficient_quota',
+  'quota_exceeded',
+])
+const transientStreamTags = new Set([
+  'server_error',
+  'overloaded',
+  'overloaded_error',
+])
+
 export const classifyRejection = ({
   status,
   message,
   networkError,
-}: Pick<RetryAttemptFailure, 'status' | 'message' | 'networkError'>):
-  | RetryCategory
-  | 'deterministic' => {
+  streamError,
+}: Pick<
+  RetryAttemptFailure,
+  'status' | 'message' | 'networkError' | 'streamError'
+>): RetryCategory | 'deterministic' => {
   if (status !== undefined) {
     if (status === 429 || (status === 503 && refusalMessage.test(message))) {
       return 'quota-or-concurrency'
     }
-    if (status === 408 || status === 409 || (status >= 500 && status <= 599)) {
+    if (
+      status === 408 ||
+      status === 409 ||
+      (status >= 500 &&
+        status <= 599 &&
+        !nonRetryableServerStatuses.has(status))
+    ) {
       return 'transient-gateway'
     }
     return 'deterministic'
+  }
+  if (streamError) {
+    const tags = [streamError.type, streamError.code].filter(
+      (tag): tag is string => tag !== undefined,
+    )
+    if (tags.some((tag) => terminalStreamTags.has(tag))) {
+      return 'deterministic'
+    }
+    if (tags.some((tag) => refusalStreamTags.has(tag))) {
+      return 'quota-or-concurrency'
+    }
+    if (tags.some((tag) => transientStreamTags.has(tag))) {
+      return 'transient-gateway'
+    }
   }
   if (refusalMessage.test(message)) {
     return 'quota-or-concurrency'
@@ -178,6 +227,64 @@ export const parseRetryAfter = (
   return Math.max(0, timestamp - nowMs)
 }
 
+const readStreamError = (frame: string): StreamError | undefined => {
+  if (!frame.includes('"error"') && !frame.includes('\\u')) {
+    return undefined
+  }
+  const data = frame
+    .split(/\r\n|[\r\n]/u)
+    .filter((line) => line.startsWith('data:'))
+    .map((line) => line.slice(5).replace(/^ /u, ''))
+    .join('\n')
+  if (!data.trimStart().startsWith('{')) {
+    return undefined
+  }
+  try {
+    const payload: unknown = JSON.parse(data)
+    if (payload && typeof payload === 'object' && 'error' in payload) {
+      const { error } = payload
+      if (error && typeof error === 'object') {
+        return {
+          type:
+            'type' in error && typeof error.type === 'string'
+              ? error.type
+              : undefined,
+          code:
+            'code' in error && typeof error.code === 'string'
+              ? error.code
+              : undefined,
+        }
+      }
+    }
+  } catch {
+    // Leave JSON and transport errors to the provider's stream parser.
+  }
+}
+
+const observeStreamErrors = (
+  body: ReadableStream<Uint8Array>,
+  onError: (error: StreamError) => void,
+) => {
+  const decoder = new TextDecoder()
+  let pending = ''
+  return body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        pending += decoder.decode(chunk, { stream: true })
+        const frames = pending.split(/\r\n\r\n|\n\n|\r\r/u)
+        pending = frames.pop() ?? ''
+        for (const frame of frames) {
+          const error = readStreamError(frame)
+          if (error) {
+            onError(error)
+          }
+        }
+        controller.enqueue(chunk)
+      },
+    }),
+  )
+}
+
 /**
  * The provider's response callback only sees successful HTTP responses.
  * Preserve HTTP failures and transport errors before the SDK formats them.
@@ -210,6 +317,27 @@ export const captureGatewayFailure =
         retryAfterMs: parseRetryAfter(
           response.headers.get('retry-after') ?? undefined,
         ),
+      })
+    } else if (
+      response.body &&
+      response.headers
+        .get('content-type')
+        ?.toLowerCase()
+        .startsWith('text/event-stream')
+    ) {
+      // The OpenAI SDK's stream error message can omit its structured type and code.
+      const body = observeStreamErrors(response.body, (streamError) => {
+        onFailure({
+          streamError,
+          retryAfterMs: parseRetryAfter(
+            response.headers.get('retry-after') ?? undefined,
+          ),
+        })
+      })
+      return new Response(body, {
+        headers: response.headers,
+        status: response.status,
+        statusText: response.statusText,
       })
     }
     return response
