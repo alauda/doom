@@ -47,9 +47,34 @@ export interface RetryEvent {
   source: 'retry-after' | 'exponential'
 }
 
+type FinalFailure = Pick<
+  RetryAttemptFailure,
+  'message' | 'status' | 'streamError'
+> & {
+  waitedMs: number
+}
+
+const formatFailureContext = ({
+  status,
+  streamError,
+}: Pick<FinalFailure, 'status' | 'streamError'>) => {
+  const labels: string[] = []
+  if (status !== undefined) {
+    labels.push(`HTTP ${status}`)
+  }
+  if (streamError?.type !== undefined) {
+    labels.push(`type=${JSON.stringify(streamError.type)}`)
+  }
+  if (streamError?.code !== undefined) {
+    labels.push(`code=${JSON.stringify(streamError.code)}`)
+  }
+  return labels.length === 0 ? '' : ` [${labels.join(' ')}]`
+}
+
 export class RejectionRetryError extends Error {
   readonly category: RetryCategory
   readonly status?: number
+  readonly streamError?: StreamError
   readonly reason: 'max-retries' | 'max-wait'
   readonly attempts: number
   readonly waitedMs: number
@@ -58,27 +83,26 @@ export class RejectionRetryError extends Error {
     message,
     category,
     status,
+    streamError,
     reason,
     attempts,
     waitedMs,
-  }: {
-    message: string
+  }: FinalFailure & {
     category: RetryCategory
-    status?: number
     reason: 'max-retries' | 'max-wait'
     attempts: number
-    waitedMs: number
   }) {
     const cause =
       category === 'quota-or-concurrency'
         ? 'kept being refused for quota-or-concurrency reasons'
         : 'kept failing with a transient gateway or network error'
     super(
-      `The model request ${cause} after ${attempts} attempt(s) and ${waitedMs}ms of backoff (${reason})${status === undefined ? '' : ` [HTTP ${status}]`}: ${message}`,
+      `The model request ${cause} after ${attempts} attempt(s) and ${waitedMs}ms of backoff (${reason})${formatFailureContext({ status, streamError })}: ${message}`,
     )
     this.name = 'RejectionRetryError'
     this.category = category
     this.status = status
+    this.streamError = streamError
     this.reason = reason
     this.attempts = attempts
     this.waitedMs = waitedMs
@@ -88,13 +112,17 @@ export class RejectionRetryError extends Error {
 export class DeterministicRejectionError extends Error {
   readonly category = 'deterministic' as const
   readonly status?: number
+  readonly streamError?: StreamError
+  readonly waitedMs: number
 
-  constructor(message: string, status?: number) {
+  constructor({ message, status, streamError, waitedMs }: FinalFailure) {
     super(
-      `The model returned a deterministic error and was not retried${status === undefined ? '' : ` [HTTP ${status}]`}: ${message}`,
+      `The model returned a deterministic error and was not retried after ${waitedMs}ms of backoff${formatFailureContext({ status, streamError })}: ${message}`,
     )
     this.name = 'DeterministicRejectionError'
     this.status = status
+    this.streamError = streamError
+    this.waitedMs = waitedMs
   }
 }
 
@@ -227,12 +255,11 @@ export const parseRetryAfter = (
   return Math.max(0, timestamp - nowMs)
 }
 
-const readStreamError = (frame: string): StreamError | undefined => {
-  if (!frame.includes('"error"') && !frame.includes('\\u')) {
+const readStreamError = (lines: string[]): StreamError | undefined => {
+  if (!lines.some((line) => line.includes('"error"') || line.includes('\\u'))) {
     return undefined
   }
-  const data = frame
-    .split(/\r\n|[\r\n]/u)
+  const data = lines
     .filter((line) => line.startsWith('data:'))
     .map((line) => line.slice(5).replace(/^ /u, ''))
     .join('\n')
@@ -266,20 +293,45 @@ const observeStreamErrors = (
   onError: (error: StreamError) => void,
 ) => {
   const decoder = new TextDecoder()
-  let pending = ''
+  const encoder = new TextEncoder()
+  const eventLines: string[] = []
+  let pendingLine = ''
+  let previousEndedWithCr = false
   return body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({
       transform(chunk, controller) {
-        pending += decoder.decode(chunk, { stream: true })
-        const frames = pending.split(/\r\n\r\n|\n\n|\r\r/u)
-        pending = frames.pop() ?? ''
-        for (const frame of frames) {
-          const error = readStreamError(frame)
+        const text = decoder.decode(chunk, { stream: true })
+        if (text === '') {
+          return
+        }
+        // SSE permits LF, CR, and CRLF on each line. A CR already emitted
+        // as LF can still absorb a leading LF from the next chunk.
+        const start = previousEndedWithCr && text.startsWith('\n') ? 1 : 0
+        previousEndedWithCr = text.endsWith('\r')
+        const normalized = text.slice(start).replace(/\r\n?/gu, '\n')
+        const lines = (pendingLine + normalized).split('\n')
+        pendingLine = lines.pop() ?? ''
+        for (const line of lines) {
+          if (line !== '') {
+            eventLines.push(line)
+            continue
+          }
+          const error = readStreamError(eventLines)
+          eventLines.length = 0
           if (error) {
             onError(error)
           }
         }
-        controller.enqueue(chunk)
+        // Give the SDK consistent delimiters so it can dispatch mixed-ending events immediately.
+        if (normalized !== '') {
+          controller.enqueue(encoder.encode(normalized))
+        }
+      },
+      flush(controller) {
+        const tail = decoder.decode()
+        if (tail !== '') {
+          controller.enqueue(encoder.encode(tail))
+        }
       },
     }),
   )
@@ -366,19 +418,18 @@ export const withRejectionBackoff = async <T>({
     }
 
     const category = classifyRejection(result)
-    const { status, message, retryAfterMs } = result
+    const { status, message, streamError, retryAfterMs } = result
+    const failure = { message, status, streamError, waitedMs }
     if (category === 'deterministic') {
-      throw new DeterministicRejectionError(message, status)
+      throw new DeterministicRejectionError(failure)
     }
     const attempts = attemptNumber + 1
     if (attemptNumber >= policy.maxRetries) {
       throw new RejectionRetryError({
-        message,
+        ...failure,
         category,
-        status,
         reason: 'max-retries',
         attempts,
-        waitedMs,
       })
     }
 
@@ -386,29 +437,26 @@ export const withRejectionBackoff = async <T>({
     const sample = random()
     const exponential = policy.baseDelayMs * 2 ** attemptNumber
     const jitter = 1 + (2 * sample - 1) * policy.jitterRatio
-    // Retry-After is the earliest the gateway wants to see this request again.
-    // If it fits, spread retries over the remaining budget without going early.
-    const delayMs =
-      retryAfterMs === undefined
-        ? Math.round(exponential * jitter)
-        : retryAfterMs > remainingMs
-          ? retryAfterMs
-          : retryAfterMs +
-            Math.floor(
-              sample *
-                Math.min(
-                  retryAfterMs * policy.jitterRatio,
-                  remainingMs - retryAfterMs,
-                ),
-            )
+    // A future Retry-After is a minimum. An elapsed minimum uses local jittered backoff.
+    const useRetryAfter = retryAfterMs !== undefined && retryAfterMs > 0
+    const delayMs = !useRetryAfter
+      ? Math.round(exponential * jitter)
+      : retryAfterMs > remainingMs
+        ? retryAfterMs
+        : retryAfterMs +
+          Math.floor(
+            sample *
+              Math.min(
+                retryAfterMs * policy.jitterRatio,
+                remainingMs - retryAfterMs,
+              ),
+          )
     if (delayMs > remainingMs) {
       throw new RejectionRetryError({
-        message,
+        ...failure,
         category,
-        status,
         reason: 'max-wait',
         attempts,
-        waitedMs,
       })
     }
 
@@ -419,7 +467,7 @@ export const withRejectionBackoff = async <T>({
       attempt: attempts,
       delayMs,
       waitedMs,
-      source: retryAfterMs === undefined ? 'exponential' : 'retry-after',
+      source: useRetryAfter ? 'retry-after' : 'exponential',
     }
     onRetry?.(event)
     await sleep(delayMs)

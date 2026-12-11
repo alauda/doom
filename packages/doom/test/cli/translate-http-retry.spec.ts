@@ -30,6 +30,8 @@ type HttpFailure = { status: number; message: string; retryAfter?: string }
 type StreamFailure = {
   streamError: { type?: string; code?: string; message: string }
   retryAfter?: string
+  endings?: readonly [line: string, blank: string]
+  splitCrLf?: boolean
 }
 type Failure =
   | HttpFailure
@@ -90,6 +92,18 @@ const terminalStreamErrors = [
   },
 ] as const
 
+const streamEndings = [
+  ['LF', ['\n', '\n'], false],
+  ['CRLF', ['\r\n', '\r\n'], false],
+  ['CR', ['\r', '\r'], false],
+  ['LF then CRLF', ['\n', '\r\n'], false],
+  ['CRLF then LF', ['\r\n', '\n'], false],
+  ['CR then CRLF', ['\r', '\r\n'], false],
+  ['CRLF then CR', ['\r\n', '\r'], false],
+  ['LF then CR', ['\n', '\r'], false],
+  ['CRLF split between chunks', ['\n', '\r\n'], true],
+] as const
+
 const wireFailures = [
   'reset',
   'timeout',
@@ -102,6 +116,9 @@ const withGateway = async <T>(run: (prepare: PrepareGateway) => Promise<T>) => {
   let path: Path = 'translation'
   let schedule: Failure[] = []
   let requests: Requests = []
+  let sendSplitLf: (() => void) | undefined
+  let expectedSplits = 0
+  let observedSplits = 0
   const server = createServer((request, response) => {
     request.resume()
     const failure = schedule.shift()
@@ -126,6 +143,11 @@ const withGateway = async <T>(run: (prepare: PrepareGateway) => Promise<T>) => {
     }
     response.writeHead(200, {
       'Content-Type': 'text/event-stream',
+      ...(typeof failure === 'object' &&
+      'splitCrLf' in failure &&
+      failure.splitCrLf
+        ? { 'X-Fixture-Split-CRLF': '1' }
+        : {}),
       ...(typeof failure === 'object' && failure.retryAfter !== undefined
         ? { 'Retry-After': failure.retryAfter }
         : {}),
@@ -148,9 +170,19 @@ const withGateway = async <T>(run: (prepare: PrepareGateway) => Promise<T>) => {
     } else if (failure === 'stream-reset') {
       response.socket?.destroySoon()
     } else if (failure) {
-      // Split the JSON across SSE data lines and the frame across writes.
-      response.write('event: error\r\ndata: {"error":\r\n')
-      response.end(`data: ${JSON.stringify(failure.streamError)}}\r\n\r\n`)
+      const [ending, blank] = failure.endings ?? ['\r\n', '\r\n']
+      const dataEnding = failure.splitCrLf ? '\r\n' : ending
+      const prefix = `event: error${ending}data: {"error":${dataEnding}`
+      const frame = `${prefix}data: ${JSON.stringify(failure.streamError)}}${ending}${blank}`
+      if (failure.splitCrLf) {
+        // Send the LF only after the real fetch body hands the CR chunk to its reader.
+        expectedSplits++
+        const boundary = prefix.length - 1
+        sendSplitLf = () => response.end(frame.slice(boundary))
+        response.write(frame.slice(0, boundary))
+      } else {
+        response.end(frame)
+      }
     } else {
       writeChunk(path === 'translation' ? translated : '[]', 'stop')
       response.end('data: [DONE]\n\n')
@@ -160,7 +192,32 @@ const withGateway = async <T>(run: (prepare: PrepareGateway) => Promise<T>) => {
   const saved = [API_KEY_ENV, BASE_URL_ENV].map(
     (name) => [name, process.env[name]] as const,
   )
+  const fetchResponse = globalThis.fetch
   try {
+    globalThis.fetch = async (...args) => {
+      const response = await fetchResponse(...args)
+      if (!response.body || !response.headers.has('x-fixture-split-crlf')) {
+        return response
+      }
+      let previousEndedWithCr = false
+      const body = response.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, controller) {
+            if (previousEndedWithCr && chunk[0] === 10) {
+              observedSplits++
+            }
+            previousEndedWithCr = chunk.at(-1) === 13
+            controller.enqueue(chunk)
+            if (previousEndedWithCr) {
+              const send = sendSplitLf
+              sendSplitLf = undefined
+              send?.()
+            }
+          },
+        }),
+      )
+      return new Response(body, response)
+    }
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
@@ -169,13 +226,16 @@ const withGateway = async <T>(run: (prepare: PrepareGateway) => Promise<T>) => {
     }
     process.env[API_KEY_ENV] = 'test-key'
     process.env[BASE_URL_ENV] = `http://127.0.0.1:${address.port}/v1`
-    return await run((nextPath, failures) => {
+    const result = await run((nextPath, failures) => {
       path = nextPath
       schedule = [...failures]
       requests = []
       return requests
     })
+    expect(observedSplits).toBe(expectedSplits)
+    return result
   } finally {
+    globalThis.fetch = fetchResponse
     for (const [name, value] of saved) {
       if (value === undefined) {
         Reflect.deleteProperty(process.env, name)
@@ -202,7 +262,13 @@ const exercisePreparedGateway = async (
   {
     maxRetries = 1,
     timeoutMs,
-  }: { maxRetries?: number; timeoutMs?: number } = {},
+    maxWaitMs = 3000,
+    baseDelayMs = 5,
+    random = () => 0.5,
+  }: Pick<Partial<RetryPolicy>, 'maxWaitMs' | 'baseDelayMs' | 'random'> & {
+    maxRetries?: number
+    timeoutMs?: number
+  } = {},
 ) => {
   const waits: number[] = []
   const activeWhileWaiting: number[] = []
@@ -224,10 +290,10 @@ const exercisePreparedGateway = async (
     })
   const retryPolicy: RetryPolicy = {
     maxRetries,
-    maxWaitMs: 3000,
-    baseDelayMs: 5,
+    maxWaitMs,
+    baseDelayMs,
     jitterRatio: 0.25,
-    random: () => 0.5,
+    random,
     sleep: async (ms) => {
       waits.push(ms)
       activeWhileWaiting.push(active)
@@ -420,6 +486,122 @@ for (const path of ['translation', 'judge'] as const) {
       expect(exhausted.outcome).toMatchObject({ error: { category } })
     },
   )
+
+  test.each(streamEndings)(
+    `${path} recovers from server_error with %s`,
+    async (_name, endings, splitCrLf) => {
+      const streamError = transientStreamErrors[0]
+      const result = await exerciseGateway(path, [
+        { streamError, endings, splitCrLf },
+      ])
+      expect(result.requests).toHaveLength(2)
+      expect(result.limiterEntries).toBe(2)
+      expect(result.outcome).toEqual({
+        value: path === 'translation' ? translated : [],
+      })
+    },
+  )
+
+  test.each([
+    ['Concurrency limit exceeded for user', 'quota-or-concurrency'],
+    ['Service unavailable', 'transient-gateway'],
+  ] as const)(
+    `${path} classifies persistent HTTP 503 with %s`,
+    async (message, category) => {
+      const response = { status: 503, message }
+      const result = await exerciseGateway(path, [response, response])
+      expect(result.requests).toHaveLength(2)
+      expect(result.waits).toEqual([5])
+      expect(result.outcome).toMatchObject({
+        error: { category, status: 503, waitedMs: 5 },
+      })
+    },
+  )
+
+  test.each([
+    ['zero', '0'],
+    ['past date', 'Sat, 01 Jan 2000 00:00:00 GMT'],
+  ])(
+    `${path} jitters local backoff for an expired Retry-After (%s)`,
+    async (_name, retryAfter) => {
+      const failure = { status: 429, message: 'Retry later', retryAfter }
+      const result = await exerciseGateway(path, [failure], {
+        baseDelayMs: 40,
+        random: () => 0.9,
+        maxWaitMs: 48,
+      })
+      expect(result.waits).toEqual([48])
+      expect(result.requests).toHaveLength(2)
+      expect(result.outcome).toEqual({
+        value: path === 'translation' ? translated : [],
+      })
+
+      const exhausted = await exerciseGateway(path, [failure, failure], {
+        maxRetries: 2,
+        baseDelayMs: 40,
+        random: () => 0.9,
+        maxWaitMs: 100,
+      })
+      expect(exhausted.requests).toHaveLength(2)
+      expect(exhausted.waits).toEqual([48])
+      expect(exhausted.outcome).toMatchObject({
+        error: {
+          category: 'quota-or-concurrency',
+          reason: 'max-wait',
+          waitedMs: 48,
+        },
+      })
+    },
+  )
+
+  test(`${path} reports stream type, code, and wait after persistent failure`, async () => {
+    const streamError = transientStreamErrors[0]
+    const result = await exerciseGateway(path, [
+      { streamError },
+      { streamError },
+    ])
+    expect(result.requests).toHaveLength(2)
+    expect(result.outcome).toHaveProperty(
+      'error.streamError.type',
+      'server_error',
+    )
+    expect(result.outcome).toMatchObject({
+      error: {
+        category: 'transient-gateway',
+        streamError: { code: streamError.code },
+        waitedMs: 5,
+      },
+    })
+    expect(result.outcome).toHaveProperty(
+      'error.message',
+      expect.stringMatching(
+        /5ms of backoff.*type="server_error" code="server_error".*: Retry later/u,
+      ),
+    )
+  })
+
+  test(`${path} reports the terminal stream error after backing off`, async () => {
+    const failure = { status: 503, message: 'Service unavailable' }
+    const streamError = terminalStreamErrors[1]
+    const result = await exerciseGateway(path, [failure, { streamError }], {
+      maxRetries: 2,
+    })
+    expect(result.requests).toHaveLength(2)
+    expect(result.waits).toEqual([5])
+    expect(result.outcome).toMatchObject({
+      error: {
+        category: 'deterministic',
+        waitedMs: 5,
+        streamError: { type: streamError.type, code: streamError.code },
+      },
+    })
+    expect(result.outcome).toHaveProperty(
+      'error.message',
+      expect.stringMatching(
+        /5ms of backoff.*type="invalid_request_error" code="invalid_parameter".*: Service temporarily unavailable for this parameter/u,
+      ),
+    )
+  })
 
   test.each(terminalStreamErrors.map((error) => [error.type, error] as const))(
     `${path} stops on a stream error (%s)`,

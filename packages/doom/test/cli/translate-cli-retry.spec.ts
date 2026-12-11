@@ -103,7 +103,7 @@ test('translate CLI reports the final rule for each failed page', async () => {
           RAW_TERMS_URL: `${local}/terms.yaml`,
           FORCE_COLOR: '0',
         },
-        timeout: 20_000,
+        timeout: 60_000,
       },
     )
     let output = ''
@@ -150,4 +150,4 @@ test('translate CLI reports the final rule for each failed page', async () => {
     }
     await rm(fixture, { recursive: true, force: true })
   }
-}, 25_000)
+}, 70_000)

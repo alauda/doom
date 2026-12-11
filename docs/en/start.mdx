@@ -1,5 +1,5 @@
 ---
-sourceSHA: a4fe7472df1e3146bac3da63bd6ce94a6e9d09e934d9b9cbe922882e45e6ce8e
+sourceSHA: 5c178e311dcdee6e11ef5db08224036c8779bc9a9443231792d722acab0eb56e
 ---
 
 # Getting Started \{#start}
@@ -200,9 +200,13 @@ Doom retries HTTP 408, 409, 429 and most 5xx responses, including 500, 502, 503,
 
 HTTP 501, 505, 506, 508, 510 and 511 stop the call immediately because another attempt requires authentication or changes to the request or server. Other HTTP 4xx errors and authentication or invalid request errors reported in a stream also stop the call immediately.
 
-When a retry budget runs out, `doom-translate:quota-or-concurrency` identifies a rate, quota, concurrency or queue refusal, and `doom-translate:transient-gateway` identifies other temporary gateway or network failures. `doom-translate:deterministic-error` identifies a model error that stopped the call immediately. Gateway retries run within the same attempt to improve the segment’s translation.
+HTTP 507 indicates insufficient server storage. Doom retries it because the gateway or upstream service may free capacity between attempts. If 507 persists, check gateway and upstream logs, available disk space and inodes, and any storage quotas on their volumes or object stores. HTTP 508 indicates a loop in resource processing. Check upstream logs for a resource or configuration cycle and resolve it before running the translation again.
 
-The retry count applies after the initial request. The total wait limit applies to each translation call or judge reading, including all its retries. By default, that limit is five minutes of backoff. When the gateway sends a valid `Retry-After` (whole seconds or an HTTP date), Doom waits at least the requested time and adds a random delay of up to 25% of that time by default. The configured jitter ratio and remaining wait budget both limit the extra delay. If the requested wait alone exceeds that budget, Doom stops retrying the call. An absent or malformed header, such as `Retry-After: -1`, uses jittered exponential backoff.
+An in-stream `insufficient_quota` error means the service rejected the request because the available quota could not cover it. The error can leave the cause unclear, for example whether a quota window will reset or an account balance needs replenishing. Bounded retries allow temporary quota restrictions to clear. If the account needs replenishing, Doom can spend up to five minutes in backoff per translation call or judge reading by default. Check the model account's balance, billing status, and quota limits when the error persists.
+
+When a retry budget runs out, `doom-translate:quota-or-concurrency` identifies a rate, quota, concurrency or queue refusal, and `doom-translate:transient-gateway` identifies other temporary gateway or network failures. `doom-translate:deterministic-error` identifies a model error that stopped the call as soon as it occurred. The final error includes the accumulated backoff, the stream error type and code when supplied, and the original error message. Gateway retries run within the same attempt to improve the segment’s translation.
+
+The retry count applies after the initial request. The total wait limit applies to each translation call or judge reading, including all its retries. By default, that limit is five minutes of backoff. When a valid `Retry-After` (whole seconds or an HTTP date) specifies a future retry time, Doom waits at least the requested time and adds a random delay of up to 25% of that time by default. The configured jitter ratio and remaining wait budget both limit the extra delay. If the requested wait alone exceeds that budget, Doom stops retrying the call. A zero-second delay, a date that has already passed, or an absent or malformed header uses jittered exponential backoff within the remaining wait budget.
 
 To estimate backoff for a page, multiply the number of translation calls and judge readings by the per-call limit. For example, a 13-segment page with one translation call and one judge reading per segment has an upper estimate of `13 × 2 × 5 = 130` minutes of backoff if all calls wait in sequence. Parallel calls can overlap their waits. Each retry counts toward the request rate limit, which defaults to 25 requests per minute. The estimate excludes model processing time, queuing for the request limit, additional attempts to improve the translation, and whole-page reviews.
 :::
