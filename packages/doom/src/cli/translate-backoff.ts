@@ -1,5 +1,3 @@
-import type { ProviderResponse } from '@earendil-works/pi-ai'
-
 export const DEFAULT_REJECTION_MAX_RETRIES = 6
 export const DEFAULT_REJECTION_MAX_WAIT_MS = 300_000
 export const DEFAULT_REJECTION_BASE_DELAY_MS = 5_000
@@ -104,15 +102,21 @@ export const parseRetryAfter = (
   return Math.max(0, timestamp - nowMs)
 }
 
-export const retryAfterFromResponse = (
-  response: ProviderResponse,
-  nowMs = Date.now(),
-) => {
-  const header = Object.entries(response.headers).find(
-    ([name]) => name.toLowerCase() === 'retry-after',
-  )?.[1]
-  return parseRetryAfter(header, nowMs)
-}
+/**
+ * The provider's response callback only sees successful HTTP responses.
+ * Inspect headers before the SDK turns a refusal into a model error message.
+ */
+export const captureRetryAfter =
+  (onRetryAfter: (delayMs: number | undefined) => void): typeof fetch =>
+  async (input, init) => {
+    const response = await globalThis.fetch(input, init)
+    if (!response.ok) {
+      onRetryAfter(
+        parseRetryAfter(response.headers.get('retry-after') ?? undefined),
+      )
+    }
+    return response
+  }
 
 const defaultSleep = (delayMs: number) =>
   new Promise<void>((resolve) => globalThis.setTimeout(resolve, delayMs))
@@ -148,14 +152,28 @@ export const withRejectionBackoff = async <T>({
       })
     }
 
-    const fromHeader = result.retryAfterMs != null
+    const { retryAfterMs } = result
+    const remainingMs = policy.maxWaitMs - waitedMs
+    const sample = random()
     const exponential = policy.baseDelayMs * 2 ** attemptNumber
-    const jitter = 1 - policy.jitterRatio + random() * policy.jitterRatio * 2
-    const requestedDelay = fromHeader
-      ? (result.retryAfterMs ?? 0)
-      : Math.round(exponential * jitter)
-    const delayMs = Math.max(0, requestedDelay)
-    if (waitedMs + delayMs > policy.maxWaitMs) {
+    const jitter = 1 + (2 * sample - 1) * policy.jitterRatio
+    // Retry-After is the earliest the gateway wants to see this request again.
+    // If it fits, spread retries over the remaining budget without going early.
+    const delayMs =
+      retryAfterMs === undefined
+        ? Math.round(exponential * jitter)
+        : retryAfterMs +
+          Math.floor(
+            sample *
+              Math.max(
+                0,
+                Math.min(
+                  retryAfterMs * policy.jitterRatio,
+                  remainingMs - retryAfterMs,
+                ),
+              ),
+          )
+    if (delayMs > remainingMs) {
       throw new RejectionRetryError({
         message: result.message,
         reason: 'max-wait',
@@ -169,7 +187,7 @@ export const withRejectionBackoff = async <T>({
       attempt: attemptNumber + 1,
       delayMs,
       waitedMs,
-      source: fromHeader ? 'retry-after' : 'exponential',
+      source: retryAfterMs === undefined ? 'exponential' : 'retry-after',
     }
     onRetry?.(event)
     await sleep(delayMs)

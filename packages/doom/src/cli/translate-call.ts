@@ -10,7 +10,7 @@ import {
   DEFAULT_REJECTION_JITTER_RATIO,
   DEFAULT_REJECTION_MAX_RETRIES,
   DEFAULT_REJECTION_MAX_WAIT_MS,
-  retryAfterFromResponse,
+  captureRetryAfter,
   withRejectionBackoff,
   type RetryPolicy,
   type RetryEvent,
@@ -171,9 +171,9 @@ export const createSegmentTranslator = ({
               models.completeSimple(model, context, {
                 reasoning: reasoningEffort,
                 maxRetries: 0,
-                onResponse: (response) => {
-                  retryAfterMs = retryAfterFromResponse(response)
-                },
+                fetch: captureRetryAfter((delay) => {
+                  retryAfterMs = delay
+                }),
               }),
             )
           } catch (error) {

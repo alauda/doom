@@ -106,6 +106,58 @@ describe('bounded rejection backoff', () => {
     expect(waits).toEqual([25])
   })
 
+  test.each([
+    [0, 100, 40],
+    [0.5, 100, 45],
+    [0.9, 100, 49],
+    [0.5, 46, 43],
+  ])(
+    'jitters Retry-After above its minimum within the wait budget',
+    async (random, maxWaitMs, expected) => {
+      const waits: number[] = []
+      const results = [refused('429 gateway_queue_full', 40), ok('translated')]
+      await withRejectionBackoff({
+        policy: {
+          maxRetries: 1,
+          maxWaitMs,
+          baseDelayMs: 5,
+          jitterRatio: 0.25,
+          random: () => random,
+          sleep: (ms) => {
+            waits.push(ms)
+            return Promise.resolve()
+          },
+        },
+        attempt: () => Promise.resolve(results.shift()!),
+      })
+      expect(waits).toEqual([expected])
+    },
+  )
+
+  test('stops immediately when Retry-After exceeds the remaining wait budget', async () => {
+    const waits: number[] = []
+    const results = [
+      refused('429 gateway_queue_full', 40),
+      refused('429 gateway_queue_full', 70),
+    ]
+    await expect(
+      withRejectionBackoff({
+        policy: {
+          maxRetries: 2,
+          maxWaitMs: 100,
+          baseDelayMs: 5,
+          jitterRatio: 0,
+          sleep: (ms) => {
+            waits.push(ms)
+            return Promise.resolve()
+          },
+        },
+        attempt: () => Promise.resolve(results.shift()!),
+      }),
+    ).rejects.toMatchObject({ reason: 'max-wait', waitedMs: 40, attempts: 2 })
+    expect(waits).toEqual([40])
+  })
+
   test('keeps jitter within the configured range', async () => {
     const waits: number[] = []
     let calls = 0
