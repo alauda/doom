@@ -10,7 +10,8 @@ import {
   DEFAULT_REJECTION_JITTER_RATIO,
   DEFAULT_REJECTION_MAX_RETRIES,
   DEFAULT_REJECTION_MAX_WAIT_MS,
-  captureRetryAfter,
+  captureGatewayFailure,
+  type GatewayFailure,
   withRejectionBackoff,
   type RetryEvent,
   type RetryPolicy,
@@ -424,15 +425,15 @@ export const createJudge = ({
       policy: retryPolicy,
       onRetry,
       attempt: async () => {
-        let retryAfterMs: number | undefined
+        let failure: GatewayFailure | undefined
         let reply: AssistantMessage
         try {
           reply = await limit(() =>
             models.completeSimple(model, context, {
               reasoning: reasoningEffort,
               maxRetries: 0,
-              fetch: captureRetryAfter((delay) => {
-                retryAfterMs = delay
+              fetch: captureGatewayFailure((details) => {
+                failure = details
               }),
             }),
           )
@@ -440,7 +441,7 @@ export const createJudge = ({
           return {
             ok: false as const,
             message: error instanceof Error ? error.message : String(error),
-            retryAfterMs,
+            ...failure,
           }
         }
         if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
@@ -451,7 +452,7 @@ export const createJudge = ({
         return {
           ok: false as const,
           message: reply.errorMessage ?? reply.stopReason,
-          retryAfterMs,
+          ...failure,
         }
       },
     })

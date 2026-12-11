@@ -26,29 +26,55 @@ describe('classifying translation gateway refusals', () => {
     'Concurrency limit exceeded for user',
     'HTTP 429 gateway_queue_full',
     '429 Too Many Requests',
-    'Service temporarily unavailable',
-    'HTTP 503 upstream unavailable',
-  ])('recognizes transient refusal: %s', (message) => {
-    expect(classifyRejection(message)).toBe('quota-or-concurrency')
+  ])('recognizes an explicit quota or concurrency refusal: %s', (message) => {
+    expect(classifyRejection({ message })).toBe('quota-or-concurrency')
   })
 
-  test('does not back off deterministic or authentication errors', () => {
-    expect(classifyRejection('doom-translate:unsplittable-block')).toBe(
-      'deterministic',
-    )
-    expect(classifyRejection('invalid API key')).toBe('deterministic')
+  test.each([
+    'Service temporarily unavailable',
+    'HTTP 503 upstream unavailable',
+    'Provider finish_reason: network_error',
+  ])('recognizes a transient gateway failure: %s', (message) => {
+    expect(classifyRejection({ message })).toBe('transient-gateway')
+  })
+
+  test.each([
+    'doom-translate:unsplittable-block',
+    'invalid API key for account 429',
+    'requested 503 tokens',
+  ])('does not retry deterministic failures: %s', (message) => {
+    expect(classifyRejection({ message })).toBe('deterministic')
+  })
+
+  test('uses the HTTP status before matching refusal text', () => {
+    expect(
+      classifyRejection({ status: 403, message: 'Concurrency limit exceeded' }),
+    ).toBe('deterministic')
   })
 })
 
 describe('Retry-After parsing', () => {
   test('accepts seconds and HTTP dates', () => {
     expect(parseRetryAfter('3', 1000)).toBe(3000)
+    expect(parseRetryAfter('0', 1000)).toBe(0)
     expect(parseRetryAfter('Thu, 01 Jan 1970 00:00:05 GMT', 1000)).toBe(4000)
+    expect(parseRetryAfter('Thursday, 01-Jan-70 00:00:05 GMT', 1000)).toBe(4000)
+    expect(parseRetryAfter('Thu Jan  1 00:00:05 1970', 1000)).toBe(4000)
   })
 
-  test('rejects malformed or past values', () => {
-    expect(parseRetryAfter('later', 1000)).toBeUndefined()
+  test('accepts past HTTP dates as zero delay', () => {
     expect(parseRetryAfter('Thu, 01 Jan 1970 00:00:00 GMT', 1000)).toBe(0)
+  })
+
+  test.each([
+    '-1',
+    '0.5',
+    '0x20',
+    'later',
+    '2026-12-11',
+    'Mon, 31 Feb 2025 00:00:00 GMT',
+  ])('rejects malformed Retry-After: %s', (value) => {
+    expect(parseRetryAfter(value, 1000)).toBeUndefined()
   })
 })
 
@@ -188,22 +214,33 @@ describe('bounded rejection backoff', () => {
   })
 
   test('classifies attempt exhaustion as quota or concurrency', async () => {
+    const maxRetries = 2
+    let calls = 0
+    const waits: number[] = []
     await expect(
       withRejectionBackoff({
         policy: {
-          maxRetries: 1,
+          maxRetries,
           maxWaitMs: 100,
-          baseDelayMs: 1,
+          baseDelayMs: 7,
           jitterRatio: 0,
-          sleep: immediate,
+          sleep: (ms) => {
+            waits.push(ms)
+            return Promise.resolve()
+          },
         },
-        attempt: () =>
-          Promise.resolve(refused('Concurrency limit exceeded for user')),
+        attempt: () => {
+          calls++
+          return Promise.resolve(refused('Concurrency limit exceeded for user'))
+        },
       }),
     ).rejects.toMatchObject({
       category: 'quota-or-concurrency',
       reason: 'max-retries',
     })
+    expect(calls).toBe(1 + maxRetries)
+    expect(waits).toHaveLength(maxRetries)
+    expect(waits).toEqual([7, 14])
   })
 
   test('classifies total-wait exhaustion as quota or concurrency', async () => {

@@ -37,6 +37,7 @@ import { loadConfig } from './load-config.js'
 import {
   DeterministicRejectionError,
   RejectionRetryError,
+  type RetryEvent,
 } from './translate-backoff.js'
 import { createSegmentTranslator } from './translate-call.js'
 import {
@@ -116,6 +117,16 @@ export interface I18nFrontmatter {
  */
 const DEFAULT_SEGMENT_DRAWS = 3
 const DEFAULT_SEGMENT_VOTES = 2
+
+const formatModelRetry = ({
+  category,
+  status,
+  delayMs,
+  attempt,
+  source,
+  waitedMs,
+}: RetryEvent) =>
+  `${category}${status === undefined ? '' : ` (HTTP ${status})`}, waiting ${delayMs}ms before retry ${attempt} (${source}, total ${waitedMs}ms).`
 
 /**
  * The translation rules.
@@ -588,9 +599,7 @@ export const translateCommand = new Command('translate')
           limit: modelCallLimit,
           retryPolicy: rejectionPolicy,
           onRetry: (event) => {
-            logger.info(
-              `Judge model refusal: waiting ${event.delayMs}ms before retry ${event.attempt} (${event.source}, total ${event.waitedMs}ms).`,
-            )
+            logger.info(`Judge model: ${formatModelRetry(event)}`)
           },
         })
       : undefined
@@ -604,9 +613,7 @@ export const translateCommand = new Command('translate')
             limit: modelCallLimit,
             retryPolicy: rejectionPolicy,
             onRetry: (event) => {
-              logger.info(
-                `Document judge refusal: waiting ${event.delayMs}ms before retry ${event.attempt} (${event.source}, total ${event.waitedMs}ms).`,
-              )
+              logger.info(`Document judge: ${formatModelRetry(event)}`)
             },
           })
         : undefined
@@ -755,7 +762,7 @@ export const translateCommand = new Command('translate')
                   {
                     rule:
                       error instanceof RejectionRetryError
-                        ? 'doom-translate:quota-or-concurrency'
+                        ? `doom-translate:${error.category}`
                         : error instanceof DeterministicRejectionError
                           ? 'doom-translate:deterministic-error'
                           : 'doom-translate:error',
@@ -860,7 +867,7 @@ export const translateCommand = new Command('translate')
             retryPolicy: rejectionPolicy,
             onRetry: (event) => {
               logger.info(
-                `${cyan(sourceRelativePath)}: model refusal, waiting ${event.delayMs}ms before retry ${event.attempt} (${event.source}, total ${event.waitedMs}ms).`,
+                `${cyan(sourceRelativePath)}: model request: ${formatModelRetry(event)}`,
               )
             },
           })

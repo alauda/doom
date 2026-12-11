@@ -1,5 +1,5 @@
 ---
-sourceSHA: 88a650615a1e5a228c59fd2c6a640bbfcdb2e638f0f834c25fb33ab0e5c4c14e
+sourceSHA: 9896e09b3782d6dfc8a307ddce1e4aea8c6e90f3c50dd423cd8767c063f77780
 ---
 
 # Getting Started \{#start}
@@ -194,9 +194,11 @@ In particular, if you use `-g '*'` for a full translation, the file lists in the
 :::
 
 :::tip
-The translation feature requires the `ALAUDA_OPENAI_BASE_URL` and `ALAUDA_OPENAI_API_KEY` environment variables to be configured locally. Please contact your team Leader to obtain them. When the gateway rejects a request for concurrency or quota reasons, you can tune `ALAUDA_OPENAI_REJECTION_MAX_RETRIES`, `ALAUDA_OPENAI_REJECTION_MAX_WAIT_MS`, `ALAUDA_OPENAI_REJECTION_BASE_DELAY_MS`, and `ALAUDA_OPENAI_REJECTION_JITTER_RATIO`. They default to 6 retries, 300000 milliseconds of total waiting, a 5000-millisecond base delay, and 0.25 jitter.
+The translation feature requires the `ALAUDA_OPENAI_BASE_URL` and `ALAUDA_OPENAI_API_KEY` environment variables to be configured locally. Please contact your team Leader to obtain them. You can tune backoff for translation and judge requests with `ALAUDA_OPENAI_REJECTION_MAX_RETRIES`, `ALAUDA_OPENAI_REJECTION_MAX_WAIT_MS`, `ALAUDA_OPENAI_REJECTION_BASE_DELAY_MS`, and `ALAUDA_OPENAI_REJECTION_JITTER_RATIO`. They default to 6 retries, 300000 milliseconds of total waiting, a 5000-millisecond base delay, and 0.25 jitter.
 
-The retry count applies after the initial request. The total wait limit applies to each translation call or judge reading, including all its retries. By default, that limit is five minutes of backoff. When the gateway sends `Retry-After`, Doom waits at least the requested time and adds a random delay of up to 25% of that time by default. The configured jitter ratio and remaining wait budget both limit the extra delay. If the requested wait alone exceeds that budget, Doom stops retrying the call.
+Doom retries HTTP 429 (rate limit), HTTP 408 and 409, HTTP 5xx, and temporary network failures such as a connection reset or timeout. It stops immediately on authentication and invalid request errors, such as HTTP 401 and 400. When a retry budget is exhausted, `doom-translate:quota-or-concurrency` identifies a rate, concurrency, or queue refusal. `doom-translate:transient-gateway` identifies other temporary gateway or network failures. `doom-translate:deterministic-error` identifies a model error that stopped the call immediately. Gateway retries do not consume a segment’s attempts to improve the translation.
+
+The retry count applies after the initial request. The total wait limit applies to each translation call or judge reading, including all its retries. By default, that limit is five minutes of backoff. When the gateway sends a valid `Retry-After` (whole seconds or an HTTP date), Doom waits at least the requested time and adds a random delay of up to 25% of that time by default. The configured jitter ratio and remaining wait budget both limit the extra delay. If the requested wait alone exceeds that budget, Doom stops retrying the call. An absent or malformed header, such as `Retry-After: -1`, uses jittered exponential backoff.
 
 To estimate backoff for a page, multiply the number of translation calls and judge readings by the per-call limit. For example, a 13-segment page with one translation call and one judge reading per segment has an upper estimate of `13 × 2 × 5 = 130` minutes of backoff if all calls wait in sequence. Parallel calls can overlap their waits. Each retry counts toward the request rate limit, which defaults to 25 requests per minute. The estimate excludes model processing time, queuing for the request limit, additional attempts to improve the translation, and whole-page reviews.
 :::

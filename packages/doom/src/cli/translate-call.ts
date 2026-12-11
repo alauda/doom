@@ -10,7 +10,8 @@ import {
   DEFAULT_REJECTION_JITTER_RATIO,
   DEFAULT_REJECTION_MAX_RETRIES,
   DEFAULT_REJECTION_MAX_WAIT_MS,
-  captureRetryAfter,
+  captureGatewayFailure,
+  type GatewayFailure,
   withRejectionBackoff,
   type RetryPolicy,
   type RetryEvent,
@@ -164,15 +165,15 @@ export const createSegmentTranslator = ({
         onRetry,
         attempt: async () => {
           calls++
-          let retryAfterMs: number | undefined
+          let failure: GatewayFailure | undefined
           let reply: AssistantMessage
           try {
             reply = await limit(() =>
               models.completeSimple(model, context, {
                 reasoning: reasoningEffort,
                 maxRetries: 0,
-                fetch: captureRetryAfter((delay) => {
-                  retryAfterMs = delay
+                fetch: captureGatewayFailure((details) => {
+                  failure = details
                 }),
               }),
             )
@@ -180,7 +181,7 @@ export const createSegmentTranslator = ({
             return {
               ok: false as const,
               message: error instanceof Error ? error.message : String(error),
-              retryAfterMs,
+              ...failure,
             }
           }
           if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
@@ -196,7 +197,7 @@ export const createSegmentTranslator = ({
           return {
             ok: false as const,
             message: reply.errorMessage ?? reply.stopReason,
-            retryAfterMs,
+            ...failure,
           }
         },
       })
