@@ -1,5 +1,11 @@
 # @alauda/doom
 
+## 2.11.6
+
+### Patch Changes
+
+- [#387](https://github.com/alauda/doom/pull/387) [`aa957ea`](https://github.com/alauda/doom/commit/aa957ea2bb96a7647faec1554119d52a71c6d85a) Thanks [@youyongsong](https://github.com/youyongsong)! - Add the opt-in `--expand-terms` build flag for static default terminology and plain-text page and search summaries.
+
 ## 2.11.5
 
 ### Patch Changes
