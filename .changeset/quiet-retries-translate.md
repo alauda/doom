@@ -2,8 +2,6 @@
 "@alauda/doom": patch
 ---
 
-Use bounded, jittered retries for temporary HTTP, network, and in-stream model failures during translation and review. Honor valid `Retry-After` headers. Retry HTTP 408, 409, 429 and most 5xx responses, as well as stream-reported server errors, overload, rate limits, and quota refusals. Stop immediately on other 4xx responses, HTTP 501, 505, 506, 508, 510 and 511, and in-stream authentication or invalid request errors.
+Add bounded, jittered waits and retries for explicit gateway refusals and known temporary failures during translation and review. Honor positive `Retry-After` values within the added wait budget. The translation calls and judge readings for a page share one budget.
 
-Use `doom-translate:quota-or-concurrency` for exhausted rate, quota, or concurrency refusals, `doom-translate:transient-gateway` for other persistent gateway or network failures, and `doom-translate:deterministic-error` for errors that stop the call immediately.
-
-Recognize in-stream errors with mixed SSE line endings and carry the error type, code, and accumulated wait in the final diagnostic. Apply local jittered backoff when a valid `Retry-After` delay has already elapsed.
+Keep the existing provider and model-call retries available when a failure receives no added wait or the added retry budget runs out. Classify the final model failure in the page summary and preserve its original message, in-stream type and code, and added wait time. Recognize stream errors across mixed SSE line endings.

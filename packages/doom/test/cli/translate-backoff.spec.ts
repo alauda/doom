@@ -6,20 +6,10 @@ import {
   DEFAULT_REJECTION_MAX_WAIT_MS,
   classifyRejection,
   parseRetryAfter,
-  withRejectionBackoff,
-  type RetryAttemptResult,
+  createRetryBudget,
+  reserveRetry,
+  type RetryPolicy,
 } from '#cli/translate-backoff.ts'
-
-const ok = <T>(value: T): RetryAttemptResult<T> => ({ ok: true, value })
-const refused = (
-  message: string,
-  retryAfterMs?: number,
-): RetryAttemptResult<never> => ({ ok: false, message, retryAfterMs })
-
-const immediate = async (ms: number) => {
-  await Promise.resolve()
-  void ms
-}
 
 describe('classifying translation gateway refusals', () => {
   test.each([
@@ -79,57 +69,51 @@ describe('Retry-After parsing', () => {
 })
 
 describe('bounded rejection backoff', () => {
-  test('retries a refusal and then returns the page', async () => {
-    const waits: number[] = []
-    let calls = 0
-    const result = await withRejectionBackoff({
-      policy: {
-        maxRetries: 3,
-        maxWaitMs: 100,
-        baseDelayMs: 10,
-        jitterRatio: 0,
-        sleep: (ms) => {
-          waits.push(ms)
-          return Promise.resolve()
-        },
-      },
-      attempt: () => {
-        calls++
-        return Promise.resolve(
-          calls < 3 ? refused('429 gateway_queue_full') : ok('translated'),
-        )
-      },
-    })
-    expect(result).toBe('translated')
-    expect(calls).toBe(3)
-    expect(waits).toEqual([10, 20])
+  const makePolicy = (options: Partial<RetryPolicy> = {}): RetryPolicy => ({
+    maxRetries: 3,
+    maxWaitMs: 100,
+    baseDelayMs: 10,
+    jitterRatio: 0,
+    ...options,
+  })
+  const refusal = { message: '429 gateway_queue_full' }
+
+  test('reserves exponential delays and reports the total', () => {
+    const policy = makePolicy()
+    const budget = createRetryBudget(policy)
+    expect(
+      reserveRetry({
+        failure: refusal,
+        attempt: 1,
+        waitedMs: 0,
+        policy,
+        budget,
+      }),
+    ).toMatchObject({ delayMs: 10, waitedMs: 10, source: 'exponential' })
+    expect(
+      reserveRetry({
+        failure: refusal,
+        attempt: 2,
+        waitedMs: 10,
+        policy,
+        budget,
+      }),
+    ).toMatchObject({ delayMs: 20, waitedMs: 30, source: 'exponential' })
+    expect(budget.remainingMs).toBe(70)
   })
 
-  test('uses Retry-After before jittered exponential delay', async () => {
-    const waits: number[] = []
-    let calls = 0
-    await withRejectionBackoff({
-      policy: {
-        maxRetries: 2,
-        maxWaitMs: 100,
-        baseDelayMs: 10,
-        jitterRatio: 1,
-        random: () => 0,
-        sleep: (ms) => {
-          waits.push(ms)
-          return Promise.resolve()
-        },
-      },
-      attempt: () => {
-        calls++
-        return Promise.resolve(
-          calls === 1
-            ? refused('429 gateway_queue_full', 25)
-            : ok('translated'),
-        )
-      },
-    })
-    expect(waits).toEqual([25])
+  test('uses Retry-After before jittered exponential delay', () => {
+    const policy = makePolicy({ jitterRatio: 1, random: () => 0 })
+    const budget = createRetryBudget(policy)
+    expect(
+      reserveRetry({
+        failure: { ...refusal, retryAfterMs: 25 },
+        attempt: 1,
+        waitedMs: 0,
+        policy,
+        budget,
+      }),
+    ).toMatchObject({ delayMs: 25, source: 'retry-after' })
   })
 
   test.each([
@@ -139,147 +123,102 @@ describe('bounded rejection backoff', () => {
     [0.5, 46, 43],
   ])(
     'jitters Retry-After above its minimum within the wait budget',
-    async (random, maxWaitMs, expected) => {
-      const waits: number[] = []
-      const results = [refused('429 gateway_queue_full', 40), ok('translated')]
-      await withRejectionBackoff({
-        policy: {
-          maxRetries: 1,
-          maxWaitMs,
-          baseDelayMs: 5,
-          jitterRatio: 0.25,
-          random: () => random,
-          sleep: (ms) => {
-            waits.push(ms)
-            return Promise.resolve()
-          },
-        },
-        attempt: () => Promise.resolve(results.shift()!),
+    (random, maxWaitMs, expected) => {
+      const policy = makePolicy({
+        maxWaitMs,
+        jitterRatio: 0.25,
+        random: () => random,
       })
-      expect(waits).toEqual([expected])
+      const budget = createRetryBudget(policy)
+      expect(
+        reserveRetry({
+          failure: { ...refusal, retryAfterMs: 40 },
+          attempt: 1,
+          waitedMs: 0,
+          policy,
+          budget,
+        })?.delayMs,
+      ).toBe(expected)
     },
   )
 
-  test('stops immediately when Retry-After exceeds the remaining wait budget', async () => {
-    const waits: number[] = []
-    const results = [
-      refused('429 gateway_queue_full', 40),
-      refused('429 gateway_queue_full', 70),
-    ]
-    await expect(
-      withRejectionBackoff({
-        policy: {
-          maxRetries: 2,
-          maxWaitMs: 100,
-          baseDelayMs: 5,
-          jitterRatio: 0,
-          sleep: (ms) => {
-            waits.push(ms)
-            return Promise.resolve()
-          },
-        },
-        attempt: () => Promise.resolve(results.shift()!),
-      }),
-    ).rejects.toMatchObject({ reason: 'max-wait', waitedMs: 40, attempts: 2 })
-    expect(waits).toEqual([40])
+  test('returns no added delay when Retry-After exceeds the shared budget', () => {
+    const policy = makePolicy()
+    const budget = createRetryBudget(policy)
+    const reserve = (retryAfterMs: number) =>
+      reserveRetry({
+        failure: { ...refusal, retryAfterMs },
+        attempt: 1,
+        waitedMs: 0,
+        policy,
+        budget,
+      })
+    expect(reserve(40)?.delayMs).toBe(40)
+    expect(reserve(70)).toBeUndefined()
+    expect(budget.remainingMs).toBe(60)
   })
 
-  test('keeps jitter within the configured range', async () => {
-    const waits: number[] = []
-    let calls = 0
-    await withRejectionBackoff({
-      policy: {
-        maxRetries: 1,
-        maxWaitMs: 100,
-        baseDelayMs: 20,
-        jitterRatio: 0.25,
-        random: () => 1,
-        sleep: (ms) => {
-          waits.push(ms)
-          return Promise.resolve()
-        },
-      },
-      attempt: () => {
-        calls++
-        return Promise.resolve(
-          calls === 1
-            ? refused('503 Service temporarily unavailable')
-            : ok('ok'),
-        )
-      },
+  test('keeps jitter within the configured range', () => {
+    const policy = makePolicy({
+      baseDelayMs: 20,
+      jitterRatio: 0.25,
+      random: () => 1,
     })
-    expect(waits[0]).toBe(25)
-    expect(waits[0]).toBeGreaterThanOrEqual(15)
-    expect(waits[0]).toBeLessThanOrEqual(25)
+    const budget = createRetryBudget(policy)
+    expect(
+      reserveRetry({
+        failure: refusal,
+        attempt: 1,
+        waitedMs: 0,
+        policy,
+        budget,
+      })?.delayMs,
+    ).toBe(25)
   })
 
-  test('classifies attempt exhaustion as quota or concurrency', async () => {
-    const maxRetries = 2
-    let calls = 0
-    const waits: number[] = []
-    await expect(
-      withRejectionBackoff({
-        policy: {
-          maxRetries,
-          maxWaitMs: 100,
-          baseDelayMs: 7,
-          jitterRatio: 0,
-          sleep: (ms) => {
-            waits.push(ms)
-            return Promise.resolve()
-          },
-        },
-        attempt: () => {
-          calls++
-          return Promise.resolve(refused('Concurrency limit exceeded for user'))
-        },
-      }),
-    ).rejects.toMatchObject({
-      category: 'quota-or-concurrency',
-      reason: 'max-retries',
-    })
-    expect(calls).toBe(1 + maxRetries)
-    expect(waits).toHaveLength(maxRetries)
-    expect(waits).toEqual([7, 14])
+  test('returns no added delay after the configured retry count', () => {
+    const policy = makePolicy({ maxRetries: 2, baseDelayMs: 7 })
+    const budget = createRetryBudget(policy)
+    const reserve = (attempt: number) =>
+      reserveRetry({
+        failure: refusal,
+        attempt,
+        waitedMs: 0,
+        policy,
+        budget,
+      })
+    expect(reserve(1)?.delayMs).toBe(7)
+    expect(reserve(2)?.delayMs).toBe(14)
+    expect(reserve(3)).toBeUndefined()
   })
 
-  test('classifies total-wait exhaustion as quota or concurrency', async () => {
-    await expect(
-      withRejectionBackoff({
-        policy: {
-          maxRetries: 5,
-          maxWaitMs: 9,
-          baseDelayMs: 10,
-          jitterRatio: 0,
-          sleep: immediate,
-        },
-        attempt: () => Promise.resolve(refused('429 gateway_queue_full')),
+  test('returns no added delay when even the first delay exceeds the budget', () => {
+    const policy = makePolicy({ maxWaitMs: 9 })
+    const budget = createRetryBudget(policy)
+    expect(
+      reserveRetry({
+        failure: refusal,
+        attempt: 1,
+        waitedMs: 0,
+        policy,
+        budget,
       }),
-    ).rejects.toMatchObject({
-      category: 'quota-or-concurrency',
-      reason: 'max-wait',
-    })
+    ).toBeUndefined()
   })
 
-  test('does not wait on deterministic failures', async () => {
-    const waits: number[] = []
-    await expect(
-      withRejectionBackoff({
-        policy: {
-          maxRetries: 5,
-          maxWaitMs: 100,
-          baseDelayMs: 10,
-          jitterRatio: 0,
-          sleep: (ms) => {
-            waits.push(ms)
-            return Promise.resolve()
-          },
-        },
-        attempt: () =>
-          Promise.resolve(refused('doom-translate:unsplittable-block')),
+  test('does not wait on deterministic failures', () => {
+    const policy = makePolicy()
+    const budget = createRetryBudget(policy)
+    expect(
+      reserveRetry({
+        failure: { message: 'doom-translate:unsplittable-block' },
+        attempt: 1,
+        waitedMs: 0,
+        policy,
+        budget,
       }),
-    ).rejects.toMatchObject({ category: 'deterministic' })
-    expect(waits).toEqual([])
+    ).toBeUndefined()
+    expect(budget.remainingMs).toBe(100)
   })
 
   test('publishes explicit defaults', () => {

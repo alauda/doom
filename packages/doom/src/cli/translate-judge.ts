@@ -1,18 +1,12 @@
-import type {
-  AssistantMessage,
-  Model,
-  Models,
-  ThinkingLevel,
-} from '@earendil-works/pi-ai'
+import type { Model, Models, ThinkingLevel } from '@earendil-works/pi-ai'
 
 import {
   DEFAULT_REJECTION_BASE_DELAY_MS,
   DEFAULT_REJECTION_JITTER_RATIO,
   DEFAULT_REJECTION_MAX_RETRIES,
   DEFAULT_REJECTION_MAX_WAIT_MS,
-  captureGatewayFailure,
-  type GatewayFailure,
-  withRejectionBackoff,
+  completeModelWithRetry,
+  type RetryBudget,
   type RetryEvent,
   type RetryPolicy,
 } from './translate-backoff.ts'
@@ -140,6 +134,7 @@ export interface CreateJudgeOptions {
   /** First backoff, doubled per attempt. */
   retryDelayMs?: number
   retryPolicy?: RetryPolicy
+  retryBudget?: RetryBudget
   onRetry?: (event: RetryEvent) => void
   /**
    * Called with each raw reading, before the draws are compared.
@@ -400,6 +395,7 @@ export const createJudge = ({
     baseDelayMs: retryDelayMs,
     jitterRatio: DEFAULT_REJECTION_JITTER_RATIO,
   },
+  retryBudget,
   onRetry,
   onDraw,
 }: CreateJudgeOptions): Judge => {
@@ -421,41 +417,24 @@ export const createJudge = ({
       ],
     }
 
-    return withRejectionBackoff({
+    const reply = await completeModelWithRetry({
+      modelRole: 'judge',
       policy: retryPolicy,
+      budget: retryBudget,
+      maxRetries,
+      retryDelayMs,
       onRetry,
-      attempt: async () => {
-        let failure: GatewayFailure | undefined
-        let reply: AssistantMessage
-        try {
-          reply = await limit(() =>
-            models.completeSimple(model, context, {
-              reasoning: reasoningEffort,
-              maxRetries: 0,
-              fetch: captureGatewayFailure((details) => {
-                failure = details
-              }),
-            }),
-          )
-        } catch (error) {
-          return {
-            ok: false as const,
-            message: error instanceof Error ? error.message : String(error),
-            ...failure,
-          }
-        }
-        if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
-          const drawn = parseFindings(contentText(reply.content))
-          onDraw?.(drawn)
-          return { ok: true as const, value: drawn }
-        }
-        return {
-          ok: false as const,
-          message: reply.errorMessage ?? reply.stopReason,
-          ...failure,
-        }
-      },
+      request: (options) =>
+        limit(() =>
+          models.completeSimple(model, context, {
+            ...options,
+            reasoning: reasoningEffort,
+          }),
+        ),
     })
+    const drawn = parseFindings(contentText(reply.content))
+    onDraw?.(drawn)
+    return drawn
   }
 
   return {

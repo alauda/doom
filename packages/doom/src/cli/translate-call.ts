@@ -1,18 +1,12 @@
-import type {
-  AssistantMessage,
-  Model,
-  Models,
-  ThinkingLevel,
-} from '@earendil-works/pi-ai'
+import type { Model, Models, ThinkingLevel } from '@earendil-works/pi-ai'
 
 import {
   DEFAULT_REJECTION_BASE_DELAY_MS,
   DEFAULT_REJECTION_JITTER_RATIO,
   DEFAULT_REJECTION_MAX_RETRIES,
   DEFAULT_REJECTION_MAX_WAIT_MS,
-  captureGatewayFailure,
-  type GatewayFailure,
-  withRejectionBackoff,
+  completeModelWithRetry,
+  type RetryBudget,
   type RetryPolicy,
   type RetryEvent,
 } from './translate-backoff.ts'
@@ -106,6 +100,7 @@ export interface CreateSegmentTranslatorOptions {
   maxRetries?: number
   retryDelayMs?: number
   retryPolicy?: RetryPolicy
+  retryBudget?: RetryBudget
   onRetry?: (event: RetryEvent) => void
 }
 
@@ -126,6 +121,7 @@ export const createSegmentTranslator = ({
     baseDelayMs: retryDelayMs,
     jitterRatio: DEFAULT_REJECTION_JITTER_RATIO,
   },
+  retryBudget,
   onRetry,
 }: CreateSegmentTranslatorOptions): SegmentTranslator => {
   let calls = 0
@@ -160,47 +156,24 @@ export const createSegmentTranslator = ({
         ],
       }
 
-      return withRejectionBackoff({
+      const reply = await completeModelWithRetry({
+        modelRole: 'translation',
         policy: retryPolicy,
+        budget: retryBudget,
+        maxRetries,
+        retryDelayMs,
         onRetry,
-        attempt: async () => {
+        request: (options) => {
           calls++
-          let failure: GatewayFailure | undefined
-          let reply: AssistantMessage
-          try {
-            reply = await limit(() =>
-              models.completeSimple(model, context, {
-                reasoning: reasoningEffort,
-                maxRetries: 0,
-                fetch: captureGatewayFailure((details) => {
-                  failure = details
-                }),
-              }),
-            )
-          } catch (error) {
-            return {
-              ok: false as const,
-              message: error instanceof Error ? error.message : String(error),
-              ...failure,
-            }
-          }
-          if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
-            return {
-              ok: true as const,
-              value: unwrap(
-                contentText(reply.content),
-                request.segment,
-                processor,
-              ),
-            }
-          }
-          return {
-            ok: false as const,
-            message: reply.errorMessage ?? reply.stopReason,
-            ...failure,
-          }
+          return limit(() =>
+            models.completeSimple(model, context, {
+              ...options,
+              reasoning: reasoningEffort,
+            }),
+          )
         },
       })
+      return unwrap(contentText(reply.content), request.segment, processor)
     },
   }
 }

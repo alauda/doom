@@ -1,9 +1,15 @@
+import type {
+  AssistantMessage,
+  SimpleStreamOptions,
+} from '@earendil-works/pi-ai'
+
 export const DEFAULT_REJECTION_MAX_RETRIES = 6
 export const DEFAULT_REJECTION_MAX_WAIT_MS = 300_000
 export const DEFAULT_REJECTION_BASE_DELAY_MS = 5_000
 export const DEFAULT_REJECTION_JITTER_RATIO = 0.25
 
 type RetryCategory = 'quota-or-concurrency' | 'transient-gateway'
+type FailureCategory = RetryCategory | 'deterministic'
 
 interface StreamError {
   type?: string
@@ -19,11 +25,6 @@ export interface RetryPolicy {
   sleep?: (delayMs: number) => Promise<void>
 }
 
-export interface RetryAttemptSuccess<T> {
-  ok: true
-  value: T
-}
-
 export interface GatewayFailure {
   status?: number
   retryAfterMs?: number
@@ -31,12 +32,17 @@ export interface GatewayFailure {
   streamError?: StreamError
 }
 
-export interface RetryAttemptFailure extends GatewayFailure {
-  ok: false
+interface GatewayFailureDetails extends GatewayFailure {
   message: string
 }
 
-export type RetryAttemptResult<T> = RetryAttemptSuccess<T> | RetryAttemptFailure
+export interface RetryBudget {
+  remainingMs: number
+}
+
+export const createRetryBudget = (policy: RetryPolicy): RetryBudget => ({
+  remainingMs: policy.maxWaitMs,
+})
 
 export interface RetryEvent {
   category: RetryCategory
@@ -47,17 +53,10 @@ export interface RetryEvent {
   source: 'retry-after' | 'exponential'
 }
 
-type FinalFailure = Pick<
-  RetryAttemptFailure,
-  'message' | 'status' | 'streamError'
-> & {
-  waitedMs: number
-}
-
 const formatFailureContext = ({
   status,
   streamError,
-}: Pick<FinalFailure, 'status' | 'streamError'>) => {
+}: Pick<GatewayFailure, 'status' | 'streamError'>) => {
   const labels: string[] = []
   if (status !== undefined) {
     labels.push(`HTTP ${status}`)
@@ -71,57 +70,26 @@ const formatFailureContext = ({
   return labels.length === 0 ? '' : ` [${labels.join(' ')}]`
 }
 
-export class RejectionRetryError extends Error {
-  readonly category: RetryCategory
-  readonly status?: number
-  readonly streamError?: StreamError
-  readonly reason: 'max-retries' | 'max-wait'
-  readonly attempts: number
-  readonly waitedMs: number
-
-  constructor({
-    message,
-    category,
-    status,
-    streamError,
-    reason,
-    attempts,
-    waitedMs,
-  }: FinalFailure & {
-    category: RetryCategory
-    reason: 'max-retries' | 'max-wait'
-    attempts: number
-  }) {
-    const cause =
-      category === 'quota-or-concurrency'
-        ? 'kept being refused for quota-or-concurrency reasons'
-        : 'kept failing with a transient gateway or network error'
-    super(
-      `The model request ${cause} after ${attempts} attempt(s) and ${waitedMs}ms of backoff (${reason})${formatFailureContext({ status, streamError })}: ${message}`,
-    )
-    this.name = 'RejectionRetryError'
-    this.category = category
-    this.status = status
-    this.streamError = streamError
-    this.reason = reason
-    this.attempts = attempts
-    this.waitedMs = waitedMs
-  }
-}
-
-export class DeterministicRejectionError extends Error {
-  readonly category = 'deterministic' as const
+// Created only at the original failure exit. Category and context are for the
+// page summary; neither affects the provider, model, or document retry policy.
+export class ModelRequestError extends Error {
+  readonly category?: FailureCategory
   readonly status?: number
   readonly streamError?: StreamError
   readonly waitedMs: number
 
-  constructor({ message, status, streamError, waitedMs }: FinalFailure) {
+  constructor(
+    modelRole: 'translation' | 'judge',
+    failure: GatewayFailureDetails,
+    waitedMs: number,
+  ) {
     super(
-      `The model returned a deterministic error and was not retried after ${waitedMs}ms of backoff${formatFailureContext({ status, streamError })}: ${message}`,
+      `The ${modelRole} model failed: ${failure.message}${formatFailureContext(failure)} (${waitedMs}ms of added backoff)`,
     )
-    this.name = 'DeterministicRejectionError'
-    this.status = status
-    this.streamError = streamError
+    this.name = 'ModelRequestError'
+    this.category = classifyRejection(failure)
+    this.status = failure.status
+    this.streamError = failure.streamError
     this.waitedMs = waitedMs
   }
 }
@@ -155,10 +123,7 @@ export const classifyRejection = ({
   message,
   networkError,
   streamError,
-}: Pick<
-  RetryAttemptFailure,
-  'status' | 'message' | 'networkError' | 'streamError'
->): RetryCategory | 'deterministic' => {
+}: GatewayFailureDetails): FailureCategory => {
   if (status !== undefined) {
     if (status === 429 || (status === 503 && refusalMessage.test(message))) {
       return 'quota-or-concurrency'
@@ -341,14 +306,23 @@ const observeStreamErrors = (
  * The provider's response callback only sees successful HTTP responses.
  * Preserve HTTP failures and transport errors before the SDK formats them.
  */
-export const captureGatewayFailure =
-  (onFailure: (failure: GatewayFailure) => void): typeof fetch =>
+const captureGatewayFailure =
+  (
+    observe: (failure: GatewayFailure | undefined) => void,
+    retryBeforeProvider: (
+      failure: GatewayFailure,
+      response?: Response,
+    ) => Promise<void>,
+  ): typeof fetch =>
   async (input, init) => {
+    // A subsequent SDK request must not inherit a previous response's details.
+    observe(undefined)
     let response: Response
     try {
       response = await globalThis.fetch(input, init)
     } catch (error) {
-      // These calls supply no caller signal. An aborted fetch comes from the SDK deadline.
+      // The only other signal here cancels a request after we have a failure.
+      // An aborted fetch at this point therefore came from the SDK deadline.
       const cause = error instanceof Error ? error.cause : undefined
       if (
         init?.signal?.aborted ||
@@ -359,17 +333,19 @@ export const captureGatewayFailure =
             cause.code,
           ))
       ) {
-        onFailure({ networkError: true })
+        const failure = { networkError: true }
+        observe(failure)
+        await retryBeforeProvider(failure)
       }
       throw error
     }
+    const retryAfterMs = parseRetryAfter(
+      response.headers.get('retry-after') ?? undefined,
+    )
     if (!response.ok) {
-      onFailure({
-        status: response.status,
-        retryAfterMs: parseRetryAfter(
-          response.headers.get('retry-after') ?? undefined,
-        ),
-      })
+      const failure = { status: response.status, retryAfterMs }
+      observe(failure)
+      await retryBeforeProvider(failure, response)
     } else if (
       response.body &&
       response.headers
@@ -379,12 +355,7 @@ export const captureGatewayFailure =
     ) {
       // The OpenAI SDK's stream error message can omit its structured type and code.
       const body = observeStreamErrors(response.body, (streamError) => {
-        onFailure({
-          streamError,
-          retryAfterMs: parseRetryAfter(
-            response.headers.get('retry-after') ?? undefined,
-          ),
-        })
+        observe({ streamError, retryAfterMs })
       })
       return new Response(body, {
         headers: response.headers,
@@ -398,78 +369,152 @@ export const captureGatewayFailure =
 const defaultSleep = (delayMs: number) =>
   new Promise<void>((resolve) => globalThis.setTimeout(resolve, delayMs))
 
-export const withRejectionBackoff = async <T>({
+export const reserveRetry = ({
+  failure,
   attempt,
+  waitedMs,
   policy,
+  budget,
+}: {
+  failure: GatewayFailureDetails
+  attempt: number
+  waitedMs: number
+  policy: RetryPolicy
+  budget: RetryBudget
+}): RetryEvent | undefined => {
+  const category = classifyRejection(failure)
+  if (category === 'deterministic' || attempt > policy.maxRetries) {
+    return
+  }
+
+  const { status, retryAfterMs } = failure
+  const sample = (policy.random ?? Math.random)()
+  const exponential = policy.baseDelayMs * 2 ** (attempt - 1)
+  const jitter = 1 + (2 * sample - 1) * policy.jitterRatio
+  const useRetryAfter = retryAfterMs !== undefined && retryAfterMs > 0
+  const delayMs = !useRetryAfter
+    ? Math.round(exponential * jitter)
+    : retryAfterMs > budget.remainingMs
+      ? retryAfterMs
+      : retryAfterMs +
+        Math.floor(
+          sample *
+            Math.min(
+              retryAfterMs * policy.jitterRatio,
+              budget.remainingMs - retryAfterMs,
+            ),
+        )
+
+  if (delayMs > budget.remainingMs) {
+    return
+  }
+  // Reserve synchronously: segment calls and judge draws can sleep concurrently.
+  budget.remainingMs -= delayMs
+  return {
+    category,
+    status,
+    attempt,
+    delayMs,
+    waitedMs: waitedMs + delayMs,
+    source: useRetryAfter ? 'retry-after' : 'exponential',
+  }
+}
+
+export const completeModelWithRetry = async ({
+  modelRole,
+  request,
+  policy,
+  budget = createRetryBudget(policy),
+  maxRetries,
+  retryDelayMs,
   onRetry,
 }: {
-  attempt: () => Promise<RetryAttemptResult<T>>
+  modelRole: 'translation' | 'judge'
+  request: (options: SimpleStreamOptions) => Promise<AssistantMessage>
   policy: RetryPolicy
+  budget?: RetryBudget
+  maxRetries: number
+  retryDelayMs: number
   onRetry?: (event: RetryEvent) => void
-}): Promise<T> => {
-  const random = policy.random ?? Math.random
-  const sleep = policy.sleep ?? defaultSleep
+}): Promise<AssistantMessage> => {
+  let addedRetries = 0
   let waitedMs = 0
+  let backoffEnabled = true
+  let failure: GatewayFailureDetails = { message: 'unknown' }
 
-  for (let attemptNumber = 0; ; attemptNumber++) {
-    const result = await attempt()
-    if (result.ok) {
-      return result.value
-    }
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    for (;;) {
+      let gatewayFailure: GatewayFailure | undefined
+      let retry: RetryEvent | undefined
+      const controller = new AbortController()
+      const planRetry = (details: GatewayFailureDetails) => {
+        if (backoffEnabled) {
+          retry = reserveRetry({
+            failure: details,
+            attempt: addedRetries + 1,
+            waitedMs,
+            policy,
+            budget,
+          })
+          backoffEnabled = retry !== undefined
+        }
+      }
 
-    const category = classifyRejection(result)
-    const { status, message, streamError, retryAfterMs } = result
-    const failure = { message, status, streamError, waitedMs }
-    if (category === 'deterministic') {
-      throw new DeterministicRejectionError(failure)
-    }
-    const attempts = attemptNumber + 1
-    if (attemptNumber >= policy.maxRetries) {
-      throw new RejectionRetryError({
-        ...failure,
-        category,
-        reason: 'max-retries',
-        attempts,
+      const reply = await request({
+        maxRetries,
+        signal: controller.signal,
+        fetch: captureGatewayFailure(
+          (details) => {
+            gatewayFailure = details
+          },
+          async (details, response) => {
+            planRetry({ ...details, message: '' })
+            if (!retry) {
+              return
+            }
+            // The two classes of 503 use the same delay. Read the body only
+            // when adding a retry, to label its log entry.
+            if (response?.status === 503) {
+              const message = await response
+                .clone()
+                .text()
+                .catch(() => '')
+              if (refusalMessage.test(message)) {
+                retry.category = 'quota-or-concurrency'
+              }
+            }
+            // Stop only this provider invocation. It is replaced by an
+            // additional request, leaving all original retries available.
+            controller.abort()
+          },
+        ),
       })
+
+      if (!retry) {
+        if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
+          return reply
+        }
+        failure = {
+          ...gatewayFailure,
+          message: reply.errorMessage ?? reply.stopReason,
+        }
+        planRetry(failure)
+      }
+
+      if (!retry) {
+        break
+      }
+      addedRetries++
+      waitedMs = retry.waitedMs
+      onRetry?.(retry)
+      // The caller has released its limiter slot before the additional sleep.
+      await (policy.sleep ?? defaultSleep)(retry.delayMs)
     }
 
-    const remainingMs = policy.maxWaitMs - waitedMs
-    const sample = random()
-    const exponential = policy.baseDelayMs * 2 ** attemptNumber
-    const jitter = 1 + (2 * sample - 1) * policy.jitterRatio
-    // A future Retry-After is a minimum. An elapsed minimum uses local jittered backoff.
-    const useRetryAfter = retryAfterMs !== undefined && retryAfterMs > 0
-    const delayMs = !useRetryAfter
-      ? Math.round(exponential * jitter)
-      : retryAfterMs > remainingMs
-        ? retryAfterMs
-        : retryAfterMs +
-          Math.floor(
-            sample *
-              Math.min(
-                retryAfterMs * policy.jitterRatio,
-                remainingMs - retryAfterMs,
-              ),
-          )
-    if (delayMs > remainingMs) {
-      throw new RejectionRetryError({
-        ...failure,
-        category,
-        reason: 'max-wait',
-        attempts,
-      })
+    if (attempt < maxRetries) {
+      await defaultSleep(retryDelayMs * 2 ** attempt)
     }
-
-    waitedMs += delayMs
-    const event: RetryEvent = {
-      category,
-      status,
-      attempt: attempts,
-      delayMs,
-      waitedMs,
-      source: useRetryAfter ? 'retry-after' : 'exponential',
-    }
-    onRetry?.(event)
-    await sleep(delayMs)
   }
+
+  throw new ModelRequestError(modelRole, failure, waitedMs)
 }
