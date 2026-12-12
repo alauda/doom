@@ -2,19 +2,23 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 
 import { logger } from '@rspress/core'
-import { Command } from 'commander'
+import { Command, Option } from 'commander'
 import { ESLint } from 'eslint'
 import { cyan } from 'yoctocolors'
 
 import doom from '../eslint.ts'
+import { SUPPORTED_LANGUAGES, type Language } from '../shared/index.ts'
 import type { GlobalCliOptions } from '../types.ts'
 import { OPTIONS_FILE, STORAGE_DIR } from '../utils/index.ts'
 
+import { lintSegmentCap } from './lint-segment-cap.ts'
 import { loadConfig } from './load-config.ts'
+import { DEFAULT_TRANSLATION_SOURCE } from './translate-source.ts'
 
 export interface LintCommandOptions {
   cspell?: boolean
   glob: string | string[]
+  translationSource: Language
   debug?: boolean
 }
 
@@ -26,12 +30,21 @@ export const lintCommand = new Command('lint')
     'Glob patterns of source dirs/files to lint',
     '**/*.{js,jsx,ts,tsx,md,mdx}',
   )
+  .addOption(
+    new Option(
+      '--translation-source <language>',
+      'Source language for the translation block-size check',
+    )
+      .choices(SUPPORTED_LANGUAGES)
+      .default(DEFAULT_TRANSLATION_SOURCE),
+  )
   .option('--no-cspell', 'Disable cspell linting')
   .option('--debug', 'Show debug logs', false)
   .action(async function (root?: string) {
     const {
       cspell,
       glob,
+      translationSource,
       // eslint-disable-next-line @typescript-eslint/no-unused-vars
       debug,
       ...globalOptions
@@ -62,13 +75,28 @@ export const lintCommand = new Command('lint')
 
     const results = await eslint.lintFiles(glob)
 
-    const { error, warning } = results.reduce(
+    let { error, warning } = results.reduce(
       (count, result) => ({
         error: count.error + result.errorCount,
         warning: count.warning + result.warningCount,
       }),
       { error: 0, warning: 0 },
     )
+
+    try {
+      const findings = await lintSegmentCap(
+        config,
+        translationSource,
+        results
+          .filter((result) => result.fatalErrorCount === 0)
+          .map((result) => result.filePath),
+      )
+      error += findings.errors
+      warning += findings.warnings
+    } catch (cause) {
+      logger.error(cause instanceof Error ? cause.message : String(cause))
+      error++
+    }
 
     logger.info(
       `Linting completed with ${error} errors and ${warning} warnings`,

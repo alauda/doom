@@ -12,12 +12,6 @@ import { glob } from 'tinyglobby'
 import { cyan, red } from 'yoctocolors'
 
 import {
-  mdProcessor,
-  mdxProcessor,
-  normalizeImgSrc,
-  type NormalizeImgSrcOptions,
-} from '../plugins/index.js'
-import {
   DEFAULT_COPY_ONLY_DIRECTORIES,
   Language,
   SUPPORTED_LANGUAGES,
@@ -27,11 +21,9 @@ import type { GlobalCliOptions, TranslateOptions } from '../types.js'
 import { OPTIONS_FILE, STORAGE_DIR, pathExists } from '../utils/index.js'
 
 import {
-  escapeMarkdownHeadingIds,
   getMatchedDocFilePaths,
   parseBoolean,
   stringifyMatter,
-  translateCodeFile,
 } from './helpers.js'
 import { loadConfig } from './load-config.js'
 import {
@@ -56,7 +48,6 @@ import {
   positiveIntFromEnv,
   rejectionPolicyFromEnv,
 } from './translate-limits.js'
-import { maskAst } from './translate-mask.js'
 import {
   DEFAULT_JUDGE_REASONING_EFFORT,
   DEFAULT_REASONING_EFFORT,
@@ -71,6 +62,11 @@ import {
 } from './translate-pipeline.js'
 import { createRepairAgent } from './translate-repair-agent.js'
 import type { SegmentCacheRecord } from './translate-segment-cache.js'
+import {
+  DEFAULT_TRANSLATION_SOURCE,
+  findTranslationSourceFiles,
+  prepareTranslationSource,
+} from './translate-source.js'
 import { resolveTerms } from './translate-terms.js'
 
 /**
@@ -378,7 +374,7 @@ export const translateCommand = new Command('translate')
   .option(
     '-s, --source <language>',
     `Document source language, one of ${supportedLanguages}`,
-    'en',
+    DEFAULT_TRANSLATION_SOURCE,
   )
   .option(
     '-t, --target <language>',
@@ -451,15 +447,10 @@ export const translateCommand = new Command('translate')
       return
     }
 
-    const sourceMatched = await glob(globs.map(removeLeadingSlash), {
-      absolute: true,
-      cwd: sourceDir,
-      onlyFiles: false,
-    })
-
-    const sourceFilePaths = await getMatchedDocFilePaths(sourceMatched)
-
-    const allSourceFilePaths = new Set(sourceFilePaths.flat())
+    const allSourceFilePaths = await findTranslationSourceFiles(
+      sourceDir,
+      globs,
+    )
 
     const internalFilePaths = await glob(config.internalRoutes || [], {
       absolute: true,
@@ -770,34 +761,18 @@ export const translateCommand = new Command('translate')
             `Translating ${cyan(sourceRelativePath)} to ${cyan(targetRelativePath)}`,
           )
 
-          const isMdx = sourceFilePath.endsWith('.mdx')
-          const processor = isMdx ? mdxProcessor : mdProcessor
-
-          const ast = processor.parse(escapeMarkdownHeadingIds(sourceContent))
-
-          const sourceBase = path.dirname(sourceFilePath)
-          const normalizeOptions = { sourceBase, targetBase }
-          const normalizeImgSrcOptions: NormalizeImgSrcOptions = {
-            ...normalizeOptions,
+          const {
+            isMdx,
+            processor,
+            tree: normalizedAst,
+            maskEntries,
+            maskedSource,
+          } = prepareTranslationSource(sourceFilePath, sourceContent, {
+            sourceBase: path.dirname(sourceFilePath),
+            targetBase,
             localPublicBase: path.resolve(docsDir, 'public'),
             translating: { source, target, copy },
-          }
-
-          const normalizedAst = {
-            ...ast,
-            children: ast.children.map((it) =>
-              translateCodeFile(
-                normalizeImgSrc(it, normalizeImgSrcOptions),
-                normalizeOptions,
-              ),
-            ),
-          }
-
-          // Everything the model must not author — link targets, JSX attribute
-          // values, code, anchors — becomes an opaque placeholder here, so the
-          // real value is never in the model's context to rewrite.
-          const maskEntries = maskAst(normalizedAst)
-          const maskedSource = processor.stringify(normalizedAst)
+          })
 
           // Proves the pairwise rules will actually compare this document
           // against its source before anything is spent translating it. Their
