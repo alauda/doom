@@ -114,6 +114,12 @@ program
     parseBoolean,
     false,
   )
+  .option(
+    '--expand-terms',
+    'Render default Term values and clean page summaries during the build',
+    parseBoolean,
+    false,
+  )
   .option('-n, --no-open', 'Do not open the browser after starting the server')
   .option('--lang <language>', 'Specify the language of the documentation')
   .command('dev', { isDefault: true })

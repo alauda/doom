@@ -41,6 +41,7 @@ import {
   permissionPlugin,
   replacePlugin,
   searchIndexPlugin,
+  seoPlugin,
 } from '../plugins/index.ts'
 import {
   isExplicitlyUnversioned,
@@ -108,6 +109,7 @@ const getCommonConfig = async ({
   editRepo,
   algolia,
   siteUrl,
+  expandTerms,
   lang,
 }: {
   config: UserConfig
@@ -127,6 +129,7 @@ const getCommonConfig = async ({
   editRepo?: boolean | string
   algolia?: boolean | 'alauda' | 'alauda-ru'
   siteUrl?: boolean
+  expandTerms?: boolean
   lang?: string
 }): Promise<UserConfig> => {
   if (lang != null) {
@@ -314,6 +317,11 @@ const getCommonConfig = async ({
         force,
       }),
       searchIndexPlugin(),
+      expandTerms &&
+        seoPlugin({
+          language: (fallbackToZh ? 'zh' : (config.lang ?? 'en')) as Language,
+          expandTerms,
+        }),
     ].filter(Boolean),
     search: algoliaOptions ? false : undefined,
     builderConfig: {
@@ -400,6 +408,7 @@ export async function loadConfig(
     editRepo,
     algolia,
     siteUrl,
+    expandTerms,
     lang,
   }: GlobalCliOptions = {},
 ): Promise<{
@@ -486,6 +495,7 @@ export async function loadConfig(
     editRepo,
     algolia,
     siteUrl,
+    expandTerms,
     lang,
   })
 
