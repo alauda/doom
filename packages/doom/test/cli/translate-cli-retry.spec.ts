@@ -20,7 +20,24 @@ test('translate CLI writes recovered pages and reports each final failure rule',
     { page: 'Oak', model: 'local-test', recovered: false },
     { page: 'Pine', model: 'local-judge', recovered: false },
   ]
-  const cases = [...httpFailures, ...truncatedStreams, { page: 'Shared' }]
+  const untaggedRefusals = [
+    {
+      page: 'WriterRefused',
+      targetModel: 'local-test',
+      message: 'Concurrency limit exceeded for user',
+    },
+    {
+      page: 'JudgeRefused',
+      targetModel: 'local-judge',
+      message: '429 gateway_queue_full',
+    },
+  ]
+  const cases = [
+    ...httpFailures,
+    ...truncatedStreams,
+    ...untaggedRefusals,
+    { page: 'Shared' },
+  ]
   const requests = new Map<string, number>()
   const server = createServer(async (request, response) => {
     if (request.url === '/terms.yaml') {
@@ -58,6 +75,11 @@ test('translate CLI writes recovered pages and reports each final failure rule',
     }
 
     response.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    if ('targetModel' in sample && parsed.model === sample.targetModel) {
+      const event = { error: { message: sample.message } }
+      response.end(`data: ${JSON.stringify(event)}\n\n`)
+      return
+    }
     if (
       'model' in sample &&
       parsed.model === sample.model &&
@@ -160,7 +182,7 @@ test('translate CLI writes recovered pages and reports each final failure rule',
       child.once('error', reject).once('close', resolve)
     })
     expect(exit, output).toBe(1)
-    expect(output).toContain('5 document(s) could not be translated')
+    expect(output).toContain('7 document(s) could not be translated')
     const rules = Object.fromEntries(
       Array.from(
         output.matchAll(
@@ -174,6 +196,8 @@ test('translate CLI writes recovered pages and reports each final failure rule',
     expect(rules.Upstream).toBe('doom-translate:transient-gateway')
     expect(rules.Oak).toBe('doom-translate:deterministic-error')
     expect(rules.Pine).toBe('doom-translate:deterministic-error')
+    expect(rules.WriterRefused).toBe('doom-translate:quota-or-concurrency')
+    expect(rules.JudgeRefused).toBe('doom-translate:quota-or-concurrency')
     expect(output).toContain('Unexpected end of JSON input')
     expect(output).toContain('en/Shared.md: model request: transient-gateway')
     expect(output).not.toContain('Judge model: transient-gateway')
@@ -190,6 +214,9 @@ test('translate CLI writes recovered pages and reports each final failure rule',
       'Pine/local-judge': 7,
       'Shared/local-test': 2,
       'Shared/local-judge': 2,
+      'WriterRefused/local-test': 8,
+      'JudgeRefused/local-test': 1,
+      'JudgeRefused/local-judge': 8,
     })
     expect((await readdir(join(fixture, 'zh'))).sort()).toEqual([
       'Bronze.md',

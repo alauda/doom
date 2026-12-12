@@ -1,5 +1,5 @@
 ---
-sourceSHA: f5e1698033250e5a21d14eaa52a25b3269c36b02a701ab08d13cb06e8dff76f0
+sourceSHA: 23a06cf295351128c700e34c47b8c9d9b5b6b354d3432df822092fc30a7c74de
 ---
 
 # Getting Started \{#start}
@@ -204,7 +204,7 @@ An in-stream `insufficient_quota` error means the service refused a request beca
 
 The page summary classifies the final model error. `doom-translate:quota-or-concurrency` identifies a rate, quota, concurrency, or queue refusal. `doom-translate:transient-gateway` identifies known temporary failures. `doom-translate:deterministic-error` identifies failures such as authentication or invalid requests that receive no added wait. The final error includes the original message, the in-stream type and code when supplied, and the added waiting time for that call.
 
-When a valid `Retry-After` (whole seconds or an HTTP date) sets a future retry time, Doom waits at least that long if the added budget allows it. By default, Doom can add up to another 25% of that delay as jitter, subject to the remaining budget. A zero-second delay, a past date, or a missing or invalid header uses jittered exponential backoff. If the delay exceeds the remaining budget, the existing retries take over. Each added retry acquires the shared rate limiter again, and sleeping releases the slot.
+When a valid `Retry-After` (whole seconds or an HTTP date) sets a future retry time, Doom waits at least that long if the added budget allows it. By default, Doom can add up to another 25% of that delay as jitter, subject to the remaining budget. Jitter can stagger retries only when the budget has room beyond the requested delay. For example, two pages that each receive `Retry-After: 300` with exactly 300 seconds left will both wait 300 seconds. A zero-second delay, a past date, or a missing or invalid header uses jittered exponential backoff. If the delay exceeds the remaining budget, the existing retries take over. Each added retry acquires the shared rate limiter again, and sleeping releases the slot.
 
 All translation calls, segment judge readings, and whole-page judge readings for a page share its default five-minute added budget. With six 13-segment pages and the default two pages at a time, three batches of five minutes give an estimated 15 minutes of added wall-clock waiting. The sum of all six page budgets gives a 30-minute upper bound for any overlap. The same cap applies when requests recover near the budget limit and when the gateway keeps refusing them.
 

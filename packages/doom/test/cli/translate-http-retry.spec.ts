@@ -1,7 +1,7 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 
-import { expect, test } from '@rstest/core'
+import { expect, rstest, test } from '@rstest/core'
 
 import {
   createRetryBudget,
@@ -282,7 +282,7 @@ const exercisePreparedGateway = async (
     random = () => 0.5,
   }: Pick<Partial<RetryPolicy>, 'maxWaitMs' | 'baseDelayMs' | 'random'> & {
     maxRetries?: number
-    mainRetries?: number
+    mainRetries?: number | 'default'
     retryBudget?: RetryBudget
     timeoutMs?: number
   } = {},
@@ -335,8 +335,9 @@ const exercisePreparedGateway = async (
     limit,
     retryPolicy,
     retryBudget,
-    maxRetries: mainRetries,
-    retryDelayMs: 1,
+    ...(mainRetries === 'default'
+      ? {}
+      : { maxRetries: mainRetries, retryDelayMs: 1 }),
     onRetry: (event: RetryEvent) => retries.push(event),
   }
   const result: Promise<string | TranslationFinding[]> =
@@ -701,6 +702,74 @@ test('translation uses exponential backoff for a negative Retry-After header', a
 
 for (const path of ['translation', 'judge'] as const) {
   const value = path === 'translation' ? translated : []
+
+  test.each([
+    ['Concurrency limit exceeded for user', 'quota-or-concurrency'],
+    ['Service temporarily unavailable', 'transient-gateway'],
+    ['429 gateway_queue_full', 'quota-or-concurrency'],
+  ] as const)(
+    `${path} waits for an SSE error containing only the message "%s"`,
+    async (message, category) => {
+      const failure = { streamError: { message } }
+      const options = { baseDelayMs: 19 }
+      const recovered = await exerciseGateway(path, [failure], options)
+      expect(recovered.waits).toEqual([19])
+      expect(recovered.requests).toHaveLength(2)
+      expect(recovered.outcome).toEqual({ value })
+
+      const exhausted = await exerciseGateway(path, [failure, failure], options)
+      expect(exhausted.waits).toEqual([19])
+      expect(exhausted.outcome).toMatchObject({
+        error: { category, waitedMs: 19 },
+      })
+      expect(exhausted.outcome).toHaveProperty(
+        'error.message',
+        expect.stringContaining(message),
+      )
+    },
+  )
+
+  test(`${path} preserves main's six outer waits on persistent HTTP 401`, async () => {
+    const outerWaits: number[] = []
+    const schedule = globalThis.setTimeout
+    const timer = rstest
+      .spyOn(globalThis, 'setTimeout')
+      .mockImplementation((...args: [callback: () => void, delay?: number]) => {
+        // Only accelerate Doom's outer retry timer. Fetch and limiter timers
+        // still run normally, and the added backoff has its own sleep recorder.
+        const [, delay] = args
+        if (
+          delay !== undefined &&
+          new Error().stack?.includes('defaultSleep')
+        ) {
+          outerWaits.push(delay)
+          args[1] = 0
+        }
+        return schedule(...args)
+      })
+    try {
+      const failure = { status: 401, message: 'Invalid API key' }
+      const result = await exerciseGateway(
+        path,
+        Array<Failure>(7).fill(failure),
+        {
+          mainRetries: 'default',
+        },
+      )
+      // The default 5-second delay doubles for each of main's six retries.
+      expect(outerWaits).toEqual([
+        5_000, 10_000, 20_000, 40_000, 80_000, 160_000,
+      ])
+      expect(result.waits).toEqual([])
+      expect(result.requests).toHaveLength(7)
+      expect(result.limiterEntries).toBe(7)
+      expect(result.outcome).toMatchObject({
+        error: { category: 'deterministic', status: 401 },
+      })
+    } finally {
+      timer.mockRestore()
+    }
+  })
 
   test.each(['truncated-json', 'truncated-choices'] as const)(
     `${path} retains main recovery and exhaustion for framed %s`,

@@ -1,4 +1,11 @@
-import { afterEach, beforeEach, describe, expect, test } from '@rstest/core'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  rstest,
+  test,
+} from '@rstest/core'
 
 import {
   CONCURRENCY_ENV,
@@ -107,6 +114,34 @@ describe('createLimits', () => {
       ),
     )
     expect(peak).toBe(1)
+  })
+
+  test('keeps the 26th model call outside the first 60-second window', async () => {
+    rstest.useFakeTimers()
+    try {
+      const { modelCallLimit } = createLimits({
+        concurrency: DEFAULT_CONCURRENCY,
+        requestsPerMinute: DEFAULT_REQUESTS_PER_MINUTE,
+      })
+      const entered: number[] = []
+      const start = Date.now()
+      const calls = Array.from({ length: 26 }, () =>
+        modelCallLimit(() => {
+          entered.push(Date.now() - start)
+          return Promise.resolve()
+        }),
+      )
+
+      await rstest.advanceTimersByTimeAsync(59_999)
+      expect(entered).toHaveLength(25)
+      // Allow one polling interval for the queued call after the window closes.
+      await rstest.advanceTimersByTimeAsync(101)
+      expect(entered).toHaveLength(26)
+      expect(entered[25]).toBeGreaterThanOrEqual(60_000)
+      await Promise.all(calls)
+    } finally {
+      rstest.useRealTimers()
+    }
   })
 })
 
