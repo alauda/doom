@@ -1,12 +1,24 @@
-import { afterEach, beforeEach, describe, expect, test } from '@rstest/core'
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  rstest,
+  test,
+} from '@rstest/core'
 
 import {
   CONCURRENCY_ENV,
   DEFAULT_CONCURRENCY,
   DEFAULT_REQUESTS_PER_MINUTE,
   REQUESTS_PER_MINUTE_ENV,
+  REJECTION_BASE_DELAY_MS_ENV,
+  REJECTION_JITTER_RATIO_ENV,
+  REJECTION_MAX_RETRIES_ENV,
+  REJECTION_MAX_WAIT_MS_ENV,
   createLimits,
   positiveIntFromEnv,
+  rejectionPolicyFromEnv,
 } from '#cli/translate-limits.ts'
 
 const NAME = CONCURRENCY_ENV
@@ -102,5 +114,90 @@ describe('createLimits', () => {
       ),
     )
     expect(peak).toBe(1)
+  })
+
+  test('keeps the 26th model call outside the first 60-second window', async () => {
+    rstest.useFakeTimers()
+    try {
+      const { modelCallLimit } = createLimits({
+        concurrency: DEFAULT_CONCURRENCY,
+        requestsPerMinute: DEFAULT_REQUESTS_PER_MINUTE,
+      })
+      const entered: number[] = []
+      const start = Date.now()
+      const calls = Array.from({ length: 26 }, () =>
+        modelCallLimit(() => {
+          entered.push(Date.now() - start)
+          return Promise.resolve()
+        }),
+      )
+
+      await rstest.advanceTimersByTimeAsync(59_999)
+      expect(entered).toHaveLength(25)
+      // Allow one polling interval for the queued call after the window closes.
+      await rstest.advanceTimersByTimeAsync(101)
+      expect(entered).toHaveLength(26)
+      expect(entered[25]).toBeGreaterThanOrEqual(60_000)
+      await Promise.all(calls)
+    } finally {
+      rstest.useRealTimers()
+    }
+  })
+})
+
+describe('rejectionPolicyFromEnv', () => {
+  const names = [
+    REJECTION_MAX_RETRIES_ENV,
+    REJECTION_MAX_WAIT_MS_ENV,
+    REJECTION_BASE_DELAY_MS_ENV,
+    REJECTION_JITTER_RATIO_ENV,
+  ]
+  const saved = new Map(names.map((name) => [name, process.env[name]]))
+
+  beforeEach(() => {
+    for (const name of names) {
+      Reflect.deleteProperty(process.env, name)
+    }
+  })
+  afterEach(() => {
+    for (const [name, value] of saved) {
+      if (value === undefined) {
+        Reflect.deleteProperty(process.env, name)
+      } else {
+        process.env[name] = value
+      }
+    }
+  })
+
+  test('uses bounded defaults', () => {
+    expect(rejectionPolicyFromEnv()).toMatchObject({
+      maxRetries: 6,
+      maxWaitMs: 300_000,
+      baseDelayMs: 5_000,
+      jitterRatio: 0.25,
+    })
+  })
+
+  test('accepts configured legal values', () => {
+    process.env[REJECTION_MAX_RETRIES_ENV] = '3'
+    process.env[REJECTION_MAX_WAIT_MS_ENV] = '90000'
+    process.env[REJECTION_BASE_DELAY_MS_ENV] = '250'
+    process.env[REJECTION_JITTER_RATIO_ENV] = '0.5'
+    expect(rejectionPolicyFromEnv()).toEqual({
+      maxRetries: 3,
+      maxWaitMs: 90_000,
+      baseDelayMs: 250,
+      jitterRatio: 0.5,
+    })
+  })
+
+  test.each([
+    [REJECTION_MAX_RETRIES_ENV, '0'],
+    [REJECTION_MAX_WAIT_MS_ENV, '-1'],
+    [REJECTION_BASE_DELAY_MS_ENV, 'nope'],
+    [REJECTION_JITTER_RATIO_ENV, '1.1'],
+  ])('rejects illegal %s value', (name, value) => {
+    process.env[name] = value
+    expect(() => rejectionPolicyFromEnv()).toThrow(name)
   })
 })

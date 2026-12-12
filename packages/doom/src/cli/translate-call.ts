@@ -1,5 +1,15 @@
 import type { Model, Models, ThinkingLevel } from '@earendil-works/pi-ai'
 
+import {
+  DEFAULT_REJECTION_BASE_DELAY_MS,
+  DEFAULT_REJECTION_JITTER_RATIO,
+  DEFAULT_REJECTION_MAX_RETRIES,
+  DEFAULT_REJECTION_MAX_WAIT_MS,
+  completeModelWithRetry,
+  type RetryBudget,
+  type RetryPolicy,
+  type RetryEvent,
+} from './translate-backoff.ts'
 import type { TranslationFinding } from './translate-checker.ts'
 import type { MaskProcessor } from './translate-mask.ts'
 import type { Segment } from './translate-segment.ts'
@@ -22,9 +32,9 @@ import type { Segment } from './translate-segment.ts'
  */
 
 /** Retries for a refused request. Transient limits are normal at corpus scale. */
-export const DEFAULT_CALL_MAX_RETRIES = 6
+export const DEFAULT_CALL_MAX_RETRIES = DEFAULT_REJECTION_MAX_RETRIES
 /** 5 s, doubled per attempt: about five minutes, the same budget as the judge. See there for the measurement. */
-export const DEFAULT_CALL_RETRY_DELAY_MS = 5_000
+export const DEFAULT_CALL_RETRY_DELAY_MS = DEFAULT_REJECTION_BASE_DELAY_MS
 
 /** How many lines of the previous segment's translation carry the voice forward. */
 export const DEFAULT_CONTEXT_TAIL = 20
@@ -89,6 +99,9 @@ export interface CreateSegmentTranslatorOptions {
   limit: <T>(run: () => Promise<T>) => Promise<T>
   maxRetries?: number
   retryDelayMs?: number
+  retryPolicy?: RetryPolicy
+  retryBudget?: RetryBudget
+  onRetry?: (event: RetryEvent) => void
 }
 
 export const createSegmentTranslator = ({
@@ -102,6 +115,14 @@ export const createSegmentTranslator = ({
   limit,
   maxRetries = DEFAULT_CALL_MAX_RETRIES,
   retryDelayMs = DEFAULT_CALL_RETRY_DELAY_MS,
+  retryPolicy = {
+    maxRetries,
+    maxWaitMs: DEFAULT_REJECTION_MAX_WAIT_MS,
+    baseDelayMs: retryDelayMs,
+    jitterRatio: DEFAULT_REJECTION_JITTER_RATIO,
+  },
+  retryBudget,
+  onRetry,
 }: CreateSegmentTranslatorOptions): SegmentTranslator => {
   let calls = 0
 
@@ -135,28 +156,24 @@ export const createSegmentTranslator = ({
         ],
       }
 
-      let lastError = 'unknown'
-      for (let attempt = 0; attempt <= maxRetries; attempt++) {
-        calls++
-        const reply = await limit(() =>
-          models.completeSimple(model, context, {
-            reasoning: reasoningEffort,
-            maxRetries,
-          }),
-        )
-        if (reply.stopReason !== 'error' && reply.stopReason !== 'aborted') {
-          return unwrap(contentText(reply.content), request.segment, processor)
-        }
-        lastError = reply.errorMessage ?? reply.stopReason
-        // A gateway that refuses is not a translation that failed, so this does
-        // not spend one of the segment's attempts. Running out still throws.
-        if (attempt < maxRetries) {
-          await new Promise((resolve) =>
-            globalThis.setTimeout(resolve, retryDelayMs * 2 ** attempt),
+      const reply = await completeModelWithRetry({
+        modelRole: 'translation',
+        policy: retryPolicy,
+        budget: retryBudget,
+        maxRetries,
+        retryDelayMs,
+        onRetry,
+        request: (options) => {
+          calls++
+          return limit(() =>
+            models.completeSimple(model, context, {
+              ...options,
+              reasoning: reasoningEffort,
+            }),
           )
-        }
-      }
-      throw new Error(`The translation model failed: ${lastError}`)
+        },
+      })
+      return unwrap(contentText(reply.content), request.segment, processor)
     },
   }
 }

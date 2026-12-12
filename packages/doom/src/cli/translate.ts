@@ -34,6 +34,11 @@ import {
   translateCodeFile,
 } from './helpers.js'
 import { loadConfig } from './load-config.js'
+import {
+  createRetryBudget,
+  ModelRequestError,
+  type RetryEvent,
+} from './translate-backoff.js'
 import { createSegmentTranslator } from './translate-call.js'
 import {
   type TranslateCheckOptions,
@@ -49,6 +54,7 @@ import {
   REQUESTS_PER_MINUTE_ENV,
   createLimits,
   positiveIntFromEnv,
+  rejectionPolicyFromEnv,
 } from './translate-limits.js'
 import { maskAst } from './translate-mask.js'
 import {
@@ -111,6 +117,25 @@ export interface I18nFrontmatter {
  */
 const DEFAULT_SEGMENT_DRAWS = 3
 const DEFAULT_SEGMENT_VOTES = 2
+
+const modelFailureRule = (error: unknown) => {
+  const category =
+    error instanceof ModelRequestError ? error.category : undefined
+  if (category === 'deterministic') {
+    return 'doom-translate:deterministic-error'
+  }
+  return category ? `doom-translate:${category}` : 'doom-translate:error'
+}
+
+const formatModelRetry = ({
+  category,
+  status,
+  delayMs,
+  attempt,
+  source,
+  waitedMs,
+}: RetryEvent) =>
+  `${category}${status === undefined ? '' : ` (HTTP ${status})`}, waiting ${delayMs}ms before retry ${attempt} (${source}, total ${waitedMs}ms).`
 
 /**
  * The translation rules.
@@ -558,6 +583,7 @@ export const translateCommand = new Command('translate')
       concurrency,
       requestsPerMinute,
     })
+    const rejectionPolicy = rejectionPolicyFromEnv()
 
     const reasoningEffort =
       translateOptions.reasoningEffort ?? DEFAULT_REASONING_EFFORT
@@ -572,27 +598,6 @@ export const translateCommand = new Command('translate')
     // second reads the finished page for what no segment can see — a term that
     // drifted between sections, a join that reads badly — and only ever
     // reports.
-    const segmentJudge = judgeEnabled
-      ? createJudge({
-          models: gateway.models,
-          model: gateway.judgeModel,
-          reasoningEffort: judgeReasoning,
-          draws: translateOptions.judge?.segmentDraws ?? DEFAULT_SEGMENT_DRAWS,
-          votes: translateOptions.judge?.segmentVotes ?? DEFAULT_SEGMENT_VOTES,
-          limit: modelCallLimit,
-        })
-      : undefined
-    const documentJudge =
-      judgeEnabled && translateOptions.fullDocJudge !== false
-        ? createJudge({
-            models: gateway.models,
-            model: gateway.judgeModel,
-            reasoningEffort: judgeReasoning,
-            draws: translateOptions.judge?.draws,
-            limit: modelCallLimit,
-          })
-        : undefined
-
     // A segment that repeated attempts could not fix goes to an agent that can
     // only edit. It may be a stronger model than the one doing the translating:
     // this path is rare and it is the hard one.
@@ -620,7 +625,7 @@ export const translateCommand = new Command('translate')
     logger.info(
       `Translating with \`${cyan(gateway.model.id)}\` (reasoning ${cyan(reasoningEffort)}), a segment at a time, up to ${cyan(String(maxSegmentAttempts))} attempt(s) per segment. ` +
         `${cyan(String(concurrency))} document(s) at a time, at most ${cyan(String(requestsPerMinute))} model request(s) a minute. ` +
-        (segmentJudge
+        (judgeEnabled
           ? `Reviewed by \`${cyan(gateway.judgeModel.id)}\`.`
           : `${red('Judge disabled')} — only the deterministic checks are running.`),
     )
@@ -733,7 +738,12 @@ export const translateCommand = new Command('translate')
             failures.push({
               file: targetRelativePath,
               result: {
-                findings: [{ rule: 'doom-translate:error', reason: detail }],
+                findings: [
+                  {
+                    rule: modelFailureRule(error),
+                    reason: detail,
+                  },
+                ],
                 failure: { kind: 'error', detail },
                 outcomes: [],
                 assemblyRounds: 0,
@@ -820,6 +830,40 @@ export const translateCommand = new Command('translate')
                   },
                 })
 
+          const retryBudget = createRetryBudget(rejectionPolicy)
+          const segmentJudge = judgeEnabled
+            ? createJudge({
+                models: gateway.models,
+                model: gateway.judgeModel,
+                reasoningEffort: judgeReasoning,
+                draws:
+                  translateOptions.judge?.segmentDraws ?? DEFAULT_SEGMENT_DRAWS,
+                votes:
+                  translateOptions.judge?.segmentVotes ?? DEFAULT_SEGMENT_VOTES,
+                limit: modelCallLimit,
+                retryPolicy: rejectionPolicy,
+                retryBudget,
+                onRetry: (event) => {
+                  logger.info(`Judge model: ${formatModelRetry(event)}`)
+                },
+              })
+            : undefined
+          const documentJudge =
+            judgeEnabled && translateOptions.fullDocJudge !== false
+              ? createJudge({
+                  models: gateway.models,
+                  model: gateway.judgeModel,
+                  reasoningEffort: judgeReasoning,
+                  draws: translateOptions.judge?.draws,
+                  limit: modelCallLimit,
+                  retryPolicy: rejectionPolicy,
+                  retryBudget,
+                  onRetry: (event) => {
+                    logger.info(`Document judge: ${formatModelRetry(event)}`)
+                  },
+                })
+              : undefined
+
           const translator = createSegmentTranslator({
             models: gateway.models,
             model: gateway.model,
@@ -829,6 +873,13 @@ export const translateCommand = new Command('translate')
             targetLanguage: Language[target],
             processor,
             limit: modelCallLimit,
+            retryPolicy: rejectionPolicy,
+            retryBudget,
+            onRetry: (event) => {
+              logger.info(
+                `${cyan(sourceRelativePath)}: model request: ${formatModelRetry(event)}`,
+              )
+            },
           })
 
           const result = await translateDocument({

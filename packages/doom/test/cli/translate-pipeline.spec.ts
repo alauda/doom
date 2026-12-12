@@ -719,6 +719,41 @@ describe('the ratchet', () => {
     expect(asked.get(0)).toBe(1)
     expect(asked.get(2)).toBe(1)
   })
+
+  test.each([
+    { name: 'delivers after the fourth send-back', resolved: true },
+    { name: 'stops after four unsuccessful send-backs', resolved: false },
+  ])('$name', async ({ resolved }) => {
+    let checks = 0
+    const { result, translator } = await run({
+      answer: (request) => translated(request.segment.text),
+      checker: checkerReturning((content) => {
+        checks++
+        return resolved && checks === 5
+          ? []
+          : [
+              {
+                rule: 'doom-lint:some-line-rule',
+                reason: 'Revise the prerequisites',
+                line: lineOf(content, '前置条件'),
+              },
+            ]
+      }),
+    })
+
+    expect(result.assemblyRounds).toBe(4)
+    expect(checks).toBe(5)
+    expect(
+      translator.seen.filter((request) => request.retry !== undefined),
+    ).toHaveLength(4)
+    if (resolved) {
+      expect(result.document).toContain('前置条件')
+      expect(result.failure).toBeUndefined()
+    } else {
+      expect(result.document).toBeUndefined()
+      expect(result.failure?.kind).toBe('assembly')
+    }
+  })
 })
 
 describe('failing', () => {

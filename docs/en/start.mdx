@@ -1,5 +1,5 @@
 ---
-sourceSHA: 93a5f6e098906ab31f8264571e394b1f030f5b74cd652e837df39857035545eb
+sourceSHA: 23a06cf295351128c700e34c47b8c9d9b5b6b354d3432df822092fc30a7c74de
 ---
 
 # Getting Started \{#start}
@@ -194,7 +194,21 @@ In particular, if you use `-g '*'` for a full translation, the file lists in the
 :::
 
 :::tip
-The translation feature requires the `ALAUDA_OPENAI_BASE_URL` and `ALAUDA_OPENAI_API_KEY` environment variables to be configured locally. Please contact your team Leader to obtain them.
+Configure the `ALAUDA_OPENAI_BASE_URL` and `ALAUDA_OPENAI_API_KEY` environment variables locally to translate documentation. Contact your team lead for the values. Doom can add a bounded wait before its existing model retries. `ALAUDA_OPENAI_REJECTION_MAX_RETRIES` defaults to six added retries per translation call or judge reading. `ALAUDA_OPENAI_REJECTION_MAX_WAIT_MS` defaults to 300000 milliseconds of added waiting per page. `ALAUDA_OPENAI_REJECTION_BASE_DELAY_MS` starts exponential backoff at 5000 milliseconds by default. `ALAUDA_OPENAI_REJECTION_JITTER_RATIO` defaults to 0.25 and spreads retries over time.
+
+Doom waits and retries explicit concurrency, quota, and queue refusals, including HTTP 429 and 503 responses that describe a refusal. It also waits before retrying known temporary failures, such as HTTP 408, 409, 500, 502, an ordinary 503, 504, and 507, connection resets, timeouts, interrupted streams, and in-stream server errors or overload. HTTP 400, 401, 403, 404, 413, 422, 501, 505, 506, 508, 510, and 511, in-stream authentication or request errors, and unrecognized failures go directly to Doom's existing model retries. Those retries also take over when the added retry count or waiting budget runs out. Doom reports a page failure after the existing provider and model-call retries are exhausted.
+
+HTTP 507 indicates insufficient server storage. The gateway or upstream service may free capacity between attempts. If 507 persists, check gateway and upstream logs, free disk space and inodes, and any volume or object storage quotas. HTTP 508 indicates a loop in resource processing. Use the upstream logs to locate and resolve the resource or configuration cycle.
+
+An in-stream `insufficient_quota` error means the service refused a request because the available quota could not cover it. The same error can indicate a temporary quota window or an account that needs funds. Bounded waits give temporary quota restrictions time to clear. If the balance has run out, Doom can add up to five minutes of waiting per page by default before its existing retries take over. Check the model account's balance, billing status, and quota limits if the error persists.
+
+The page summary classifies the final model error. `doom-translate:quota-or-concurrency` identifies a rate, quota, concurrency, or queue refusal. `doom-translate:transient-gateway` identifies known temporary failures. `doom-translate:deterministic-error` identifies failures such as authentication or invalid requests that receive no added wait. The final error includes the original message, the in-stream type and code when supplied, and the added waiting time for that call.
+
+When a valid `Retry-After` (whole seconds or an HTTP date) sets a future retry time, Doom waits at least that long if the added budget allows it. By default, Doom can add up to another 25% of that delay as jitter, subject to the remaining budget. Jitter can stagger retries only when the budget has room beyond the requested delay. For example, two pages that each receive `Retry-After: 300` with exactly 300 seconds left will both wait 300 seconds. A zero-second delay, a past date, or a missing or invalid header uses jittered exponential backoff. If the delay exceeds the remaining budget, the existing retries take over. Each added retry acquires the shared rate limiter again, and sleeping releases the slot.
+
+All translation calls, segment judge readings, and whole-page judge readings for a page share its default five-minute added budget. With six 13-segment pages and the default two pages at a time, three batches of five minutes give an estimated 15 minutes of added wall-clock waiting. The sum of all six page budgets gives a 30-minute upper bound for any overlap. The same cap applies when requests recover near the budget limit and when the gateway keeps refusing them.
+
+The existing retries have their own waits. For example, if a gateway returns 429 with `Retry-After: 60` until the 49th request succeeds on each translation call, a 13-segment page can spend about 330.75 minutes waiting on translation alone. Those existing retry delays follow the same schedule. The six-page added budget, model response times, and time in the rate-limit queue are separate. The existing waits alone can exceed a three-hour translation step timeout.
 :::
 
 You can use metadata in the documentation to control translation behavior:
