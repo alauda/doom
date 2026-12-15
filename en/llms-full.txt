@@ -19830,9 +19830,16 @@ Arguments:
 
 Options:
   -g, --glob <path...>  Glob patterns of source dirs/files to lint (default: "**/*.{js,jsx,ts,tsx,md,mdx}")
+  --translation-source <language>  Source language for the translation block-size check (default: "en")
   --no-cspell           Disable cspell linting
   -h, --help            display help for command
 ```
+
+Doom checks source pages for blocks that the translation segmenter cannot split. The check uses the site's translation settings, including `translate.segmentHardCap`. It examines pages selected by both the lint glob and the source enumeration used by `doom translate -g '*'`. The source language defaults to `en`, like `doom translate`. Set `--translation-source zh`, for example, if the translation command uses `--source zh`.
+
+When `DOOM_LINT_PR_BASE` is unset, oversized blocks produce warnings and leave the exit code unchanged. Set it to the full 40-character merge-base commit SHA to check only changed pages and report oversized blocks as errors. An empty value, an unavailable commit, or a Git diff error fails lint with a diagnostic. A valid empty diff passes this check.
+
+The check skips internal pages, pages that Doom only copies, and pages excluded from automatic translation. It checks the source even when all target translations are current, because a forced run or a new target language still needs to split the source. Split oversized tables or other blocks at the reported line.
 
 `doom lint` is based on [`ESLint`](https://eslint.org/) and [`cspell`](https://cspell.org/). If you want a better experience in your editor, you can install the corresponding plugins [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) / [CSpell](https://marketplace.visualstudio.com/items?itemName=streetsidesoftware.code-spell-checker), and then create the corresponding configuration files:
 

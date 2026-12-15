@@ -19831,9 +19831,16 @@ Arguments:
 
 Options:
   -g, --glob <path...>  Glob patterns of source dirs/files to lint (default: "**/*.{js,jsx,ts,tsx,md,mdx}")
+  --translation-source <language>  Source language for the translation block-size check (default: "en")
   --no-cspell           Disable cspell linting
   -h, --help            display help for command
 ```
+
+Doom 会检查源文档中翻译时无法拆分的超限内容块。检查读取站点的翻译配置，包括 `translate.segmentHardCap`，并取 lint 文件范围与 `doom translate -g '*'` 源页范围的交集。源语言与 `doom translate` 一样默认为 `en`。如果翻译命令使用 `--source zh`，运行 lint 时请指定 `--translation-source zh`。
+
+未设置 `DOOM_LINT_PR_BASE` 时，超限只产生告警，退出码不变。将它设为拉取请求和目标分支共同祖先的完整 40 位提交 SHA 后，此检查只处理改动页，并将超限报为错误。变量值为空、提交不可用或 Git 无法读取差异时，lint 会失败并给出诊断。合法的空差异通过这项检查。
+
+内部页面、只复制的页面和已禁用自动翻译的页面会跳过检查。即使所有目标译文都已同步，检查仍会处理源页，因为强制重译或新增目标语言时仍要对源页分段。请在报出的行号处拆分超限表格或其他内容块。
 
 `doom lint` 基于 [`ESLint`](https://eslint.org/) 和 [`cspell`](https://cspell.org/)，如果希望在编辑器中拥有更好的体验，可以安装相应的插件 [ESLint](https://marketplace.visualstudio.com/items?itemName=dbaeumer.vscode-eslint) / [CSpell](https://marketplace.visualstudio.com/items?itemName=streetsidesoftware.code-spell-checker)，然后创建相应的配置文件:
 
