@@ -1,5 +1,11 @@
 # @alauda/doom
 
+## 2.11.8
+
+### Patch Changes
+
+- [#391](https://github.com/alauda/doom/pull/391) [`0431db0`](https://github.com/alauda/doom/commit/0431db0aed4ae4b5c779f2bb677d2b97e7b79d50) Thanks [@youyongsong](https://github.com/youyongsong)! - Report source blocks that are too large for the translation segmenter to split. Lint uses the same source enumeration, page preparation, site configuration, and segmentation as translation. Match a custom translation source with `doom lint --translation-source <language>`. A verified PR merge base in `DOOM_LINT_PR_BASE` limits errors to changed source pages. A valid empty diff passes this check, while an invalid base or failed diff emits a diagnostic and fails lint. With the variable unset, oversized blocks produce warnings.
+
 ## 2.11.7
 
 ### Patch Changes
